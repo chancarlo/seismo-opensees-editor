@@ -18,7 +18,7 @@ Done (minimal first version):
   (https://claude.ai/artifact/TPFWjaCF7zJmCb4z1BJG3k, slug d5a8e96e-6e6e-4bf6-8c4e-b30904df70c3).
   Republish after changes with publish_files (slug + base_version). `tests/test_js_parser.py` checks the
   JS parser against the Python reader (needs node). `.py` scripts cannot run in the page.
-- Tests: 68 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
+- Tests: 82 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
   three pairs (S52: 13,160 nodes, 18,154 elements, 722 classes, 2,459 constraints, 9,779 loads, 549
   sections: every decoded field matches), JS↔Python parity for `.spf` (node) and `.xml` (headless Chromium).
 - Second round (user: "all elements viewable including points, links, mass, loads; extruded view; releases,
@@ -33,6 +33,55 @@ Done (minimal first version):
   orientation or section; opacity slider; key `E` toggles the mode.
 - Layer panel group "Points" (first): Nodes (synced with the header checkbox, key `N`) and one-node
   elements (key `P`). Picking skips point and zero-length symbols whose layer is off.
+
+- Definitions data (third round): `Model.defs[kind]` for kind in section / class / material, each
+  `{title, cols, names, rows}` (a cell is a string, a number or a list of numbers), plus per-element
+  `elem_class`, `elem_section`, per-section `section_materials` and `section_profile` (index in
+  `solid.profiles`). `details('section'|'class'|'material', i)` gives a definition's full page. Filled by the
+  `.spf` and `.xml` readers, the JS ports and the OpenSeesPy runner (where `class` holds the geomTransf
+  transformations).
+- Interface round (user's plan, approved as "Below floor 2. Clip 3. Yes 4. Do all at once"), all in
+  `seismoview/web/`:
+  - `analysis.js` (pure functions, no three.js; tested by `tests/test_analysis.py` through
+    `tests/analysis_dump.mjs`): `memberKinds` (member type from the name prefix, else from the geometry,
+    flagged `guessed`), `detectLevels`, `detectGrids`, `modelChecks`, `prismCut` (cut faces), `cluster`
+    (returns the median of each cluster, a value taken from the data).
+  - Member type prefixes (user's convention, from their table): WL wall pier, CL column, BM beam, CB coupling /
+    transfer beam, SG slab strip, RA rigid arm, RF rigid frame, LSH shear link, M_LEVEL_ floor mass. An RF
+    element touching a floor mass node is "Rigid frame (star)". Prefix match is case-insensitive, longest
+    prefix first, and the prefix must end the name's leading letters (`RA` does not match `RAMP1`) unless it
+    ends with a non-letter itself (`M_LEVEL_`). Unmatched names (flagged guessed): one node → Point element,
+    more than two → Shell / area element, zero length or a link/spring/bearing element type → Link, vertical →
+    Wall pier if the section aspect is ≥ 4 else Column, horizontal → Slab strip if the section is ≥ 3 times
+    wider than deep else Beam, inclined → Brace.
+  - Levels: rigid diaphragm master heights; else floor masses (if few per height); else heights where many
+    horizontal members start. The lowest support height is "Base". Heights closer than 1e-5 × the model's
+    height are one level.
+  - Level clearance (so a cut at a floor does not slice the slab/beams there): for each level, the largest
+    half vertical extent of the horizontal extruded members at that level ×1.02, at least 2% and at most 45%
+    of the smaller adjacent storey. A bound "at level k" is z_k ± that clearance (side +1 = just above the
+    floor's members). Plan of level k = from just above level k−1 to just above level k.
+  - Clip mode: GPU clipping planes (half-spaces n·p ≤ c in centred coordinates) plus cut faces drawn on
+    extruded members crossing a plane. Filter mode: an element is shown when its centroid is in the range.
+    A node is shown when an element using it is shown, or it is free and in the range, or it is a diaphragm
+    master with a visible slave. Hidden, clipped and filtered items cannot be picked.
+  - One per-element visibility mask (`elemVis` = isolate/hide stack × range × slab mode) drives every layer;
+    symbols carry an owner (`own`) element or node.
+  - Extruded view: slabs (member type Slab strip) can be solid / see-through / outline / hidden. Symbols are
+    lifted towards the camera in the vertex shader (`uLift`, 1.25 × the 90th percentile of half the smaller
+    section dimension) so those behind a solid are hidden;
+    "show through" turns off their depth test. Layer on/off state is kept separately for Lines and
+    Extruded mode; loads start off in Extruded mode, diaphragm master restraints (their own layer) in both.
+  - Orthographic camera (frustum = model radius, zoom changes the scale) with a scale bar; Top/Front/Side
+    use it. Elevations along a grid line or a drawn line keep a slab of ± slice thickness.
+  - Selection: click / Ctrl+click / Shift+drag (window left→right, crossing right→left) / select by;
+    multi-selection summary in Properties.
+  - Browser storage (localStorage): `seismoview-prefixes` (the prefix table) and
+    `seismoview-levels:<file name>:<node count>:<element count>:<up axis>` (edited levels).
+  - `sectionsvg.js` draws a rect or circle section with dimensions (size in the file's length unit).
+  - UI test: `tests/test_viewer_ui.py` runs `tests/ui_smoke.cjs` (headless Chromium) on a synthetic `.spf` and,
+    when present, on S52: no console errors; levels, plan, elevation, selection, isolate/hide/back, range,
+    definitions, checks, labels and the prefix dialog work.
 
 Performance: S52 (57 MB stream) loads in ~0.5 s; a synthetic 15k-node/25k-element model loads in
 ~0.4 s; the browser builds the scene in ~60 ms (one draw call per layer, screen-space CPU picking).
@@ -49,7 +98,10 @@ Not done / next steps:
   BM1/BM3/BM5/BM7 in probe_releases release in SeismoStruct (they set Release_0..3 respectively).
 - Element offsets (@1805) are still unverified: every sample has zero offsets. The pair named
   "probe_rigidlink_offset" models the offset with a rigid link instead (n2→n3, DOF_0 only).
-- Viewer ideas: labels, orthographic camera, colour by class, extruded shells/infills (thickness).
+- Viewer: reinforcing bars are not drawn in the section figure; extruded shells/infills (thickness) are not
+  drawn; no colour by class. Members whose section has no known shape are not extruded (the check "Members
+  with no section drawn" lists them).
+- `Damping_Parameter` (class records): what the value means is not verified.
 
 ### Sample files
 

@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <title>SeismoView model viewer</title>
-<meta name="claude:search" content="A 3D viewer for SeismoStruct structural models. Choose or drop a .spf project file or an XML export and the page draws every node and element; rotate, pan and zoom, click an item to see all its properties, or search by name. The file is read inside the page and is not uploaded. Dark engineering-tool look with a 3D wireframe view between two side panels.">
+<meta name="claude:search" content="A 3D viewer for SeismoStruct structural models. Choose or drop a .spf project file or an XML export and the page draws every node and element; rotate, pan and zoom, select and isolate members, clip a height range, see floor plans and elevations, and read every property, section and material definition. The file is read inside the page and is not uploaded. Dark engineering-tool look with a 3D view between two side panels.">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="style.css">
-<script>window.SEISMOVIEW_LOCAL = true;</script>
 <script type="importmap">
 { "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/" } }
 </script>
+<script>window.SEISMOVIEW_LOCAL = true;</script>
 </head>
 <body>
 <header id="bar">
@@ -18,20 +18,23 @@
   <input id="file-input" type="file" accept=".spf,.xml,.zip" hidden>
   <span id="file-label" class="file-label">no model loaded</span>
   <div class="search">
-    <input id="search" type="search" placeholder="Search node or element name  ( / )" autocomplete="off" spellcheck="false" disabled>
+    <input id="search" type="search" placeholder="Search node, element, section or material  ( / )" autocomplete="off" spellcheck="false" disabled>
     <div id="search-results" class="search-results" hidden></div>
   </div>
   <div class="views">
-    <button data-view="fit" title="Fit model (F)">Fit</button>
+    <button data-view="fit" title="Fit the shown members (F)">Fit</button>
     <button data-view="iso" title="Isometric view">Iso</button>
-    <button data-view="top" title="Top view">Top</button>
-    <button data-view="front" title="Front view">Front</button>
-    <button data-view="side" title="Side view">Side</button>
+    <button data-view="top" title="Top view (parallel projection)">Top</button>
+    <button data-view="front" title="Front elevation (parallel projection)">Front</button>
+    <button data-view="side" title="Side elevation (parallel projection)">Side</button>
+  </div>
+  <div class="views seg" id="proj-btns" title="Perspective or parallel (orthographic) projection (5)">
+    <button data-proj="persp" class="on">Persp</button><button data-proj="ortho">Ortho</button>
   </div>
   <label class="opt" title="Vertical axis of the model">Up
     <select id="up-axis"><option value="z">Z</option><option value="y">Y</option></select>
   </label>
-  <div class="views seg" id="mode-btns" title="Draw members as lines, or extruded with their section shapes">
+  <div class="views seg" id="mode-btns" title="Draw members as lines, or extruded with their section shapes (E)">
     <button data-mode="lines" class="on">Lines</button>
     <button data-mode="solid">Extruded</button>
   </div>
@@ -43,44 +46,195 @@
 
 <main>
   <aside id="left">
-    <section>
-      <h2>Model</h2>
-      <table id="info" class="kv"></table>
-      <div id="warnings"></div>
-    </section>
-    <section>
-      <h2>Element types</h2>
-      <label class="opt colorby">Colour by
-        <select id="color-by">
-          <option value="type">element type</option>
-          <option value="orient">orientation (vertical / horizontal / inclined)</option>
-          <option value="section">section</option>
-        </select>
-      </label>
-      <div id="color-key" class="legend"></div>
-      <div id="legend" class="legend"></div>
-    </section>
-    <section>
-      <h2>Points, supports, constraints, loads</h2>
-      <div id="layers" class="legend"></div>
-    </section>
-    <section>
-      <h2>Tables</h2>
-      <div id="tables" class="tables"></div>
-    </section>
+    <nav class="tabs" id="left-tabs">
+      <button data-tab="display" class="on">Display</button><button data-tab="levels">Levels</button><button data-tab="select">Select</button><button data-tab="defs">Definitions</button><button data-tab="checks">Checks</button>
+    </nav>
+    <div class="tab" id="tab-display">
+      <section>
+        <h2>Model</h2>
+        <table id="info" class="kv"></table>
+        <div id="warnings"></div>
+      </section>
+      <section>
+        <h2>Elements</h2>
+        <label class="opt colorby">Colour by
+          <select id="color-by">
+            <option value="kind">member type</option>
+            <option value="type">element type</option>
+            <option value="orient">orientation (vertical / horizontal / inclined)</option>
+            <option value="section">section</option>
+          </select>
+        </label>
+        <div id="color-key" class="legend"></div>
+        <div class="subhead"><span>Member types</span><button id="btn-prefixes" class="small" title="Edit the element name prefixes that give member types">Prefixes…</button></div>
+        <div id="kind-legend" class="legend"></div>
+        <div class="subhead"><span>Element types</span></div>
+        <div id="legend" class="legend"></div>
+      </section>
+      <section>
+        <h2>Points, supports, constraints, loads</h2>
+        <label class="opt"><input type="checkbox" id="sym-through"> Show symbols through extruded members</label>
+        <div id="layers-mode-note" class="note"></div>
+        <div id="layers" class="legend"></div>
+      </section>
+      <section>
+        <h2>Extruded view</h2>
+        <label class="opt">Slab strips
+          <select id="slab-mode">
+            <option value="solid">solid</option>
+            <option value="see">see-through</option>
+            <option value="outline">outline only</option>
+            <option value="hidden">hidden</option>
+          </select>
+        </label>
+      </section>
+      <section>
+        <h2>Labels</h2>
+        <label class="opt">Show
+          <select id="label-mode">
+            <option value="off">no labels</option>
+            <option value="elem">element names</option>
+            <option value="kind">member types</option>
+            <option value="section">section names</option>
+            <option value="node">node names</option>
+          </select>
+        </label>
+        <div id="label-note" class="note"></div>
+      </section>
+    </div>
+    <div class="tab" id="tab-levels" hidden>
+      <section>
+        <h2>Levels</h2>
+        <div id="levels-src" class="note"></div>
+        <table id="levels" class="levels"></table>
+        <div class="row">
+          <input id="level-z" type="number" step="any" placeholder="height">
+          <button id="btn-add-level">Add level</button>
+          <button id="btn-redetect" title="Forget the edits and detect the levels again">Detect again</button>
+        </div>
+        <p class="note">Plan: the floor and the storey below it. PgUp / PgDn: next level.</p>
+      </section>
+      <section>
+        <h2>Range</h2>
+        <div class="row"><div class="views seg" id="range-mode">
+          <button data-rmode="clip" class="on" title="Cut members at the range limits">Clip</button><button data-rmode="filter" title="Show only members whose centre lies inside the range">Filter</button>
+        </div></div>
+        <div class="range-row"><span>From</span><select id="range-from"></select><input id="range-from-z" type="number" step="any"></div>
+        <div class="range-row"><span>To</span><select id="range-to"></select><input id="range-to-z" type="number" step="any"></div>
+        <details class="boxdet">
+          <summary>Section box in plan</summary>
+          <div class="range-row"><span id="box-x-label">x</span><input id="box-x0" type="number" step="any" placeholder="from"><input id="box-x1" type="number" step="any" placeholder="to"></div>
+          <div class="range-row"><span id="box-y-label">y</span><input id="box-y0" type="number" step="any" placeholder="from"><input id="box-y1" type="number" step="any" placeholder="to"></div>
+        </details>
+        <div class="row">
+          <button id="btn-box-sel" title="Range and plan box around the selected items">Box around selection</button>
+          <button id="btn-range-clear">Clear range</button>
+        </div>
+        <div id="range-note" class="note"></div>
+      </section>
+      <section>
+        <h2>Elevations</h2>
+        <div class="range-row"><span>Slice</span><input id="slice-t" type="number" min="0" step="any" value="1"><span class="note">thickness</span></div>
+        <div class="row"><button id="btn-draw-line" title="Click two points in a top view">Draw a section line…</button></div>
+        <div id="grids" class="legend"></div>
+      </section>
+    </div>
+    <div class="tab" id="tab-select" hidden>
+      <section>
+        <h2>Select by</h2>
+        <select id="sel-by"></select>
+        <div id="sel-by-value">
+          <div data-by="kind"><select id="sbv-kind"></select></div>
+          <div data-by="type" hidden><select id="sbv-type"></select></div>
+          <div hidden><input id="sbv-pattern" type="text" list="sbv-defs" spellcheck="false"><datalist id="sbv-defs"></datalist></div>
+          <div data-by="level" hidden class="range-row"><span>From</span><select id="sbl-from"></select><span>to</span><select id="sbl-to"></select></div>
+          <div data-by="connected" hidden class="note">Elements sharing a node with the selected items.</div>
+        </div>
+        <div class="row">
+          <button id="sel-new" class="primary" title="Replace the selection">Select</button>
+          <button id="sel-add">Add</button>
+          <button id="sel-remove">Remove</button>
+          <button id="sel-within" title="Keep only the selected elements that match">Within</button>
+        </div>
+        <p class="note">Only shown elements are selected (not hidden, filtered out or switched off in the legend).</p>
+      </section>
+      <section>
+        <h2>Mouse and keys</h2>
+        <table class="kv keys">
+          <tr><td>Click</td><td>select (click again on the same spot for the item behind)</td></tr>
+          <tr><td>Ctrl+click</td><td>add to or remove from the selection</td></tr>
+          <tr><td>Shift+drag</td><td>box: left to right takes elements fully inside, right to left also elements crossing the box (Ctrl: add, Alt: remove)</td></tr>
+          <tr><td>Ctrl+A</td><td>select all shown elements</td></tr>
+          <tr><td>I / H / U / B</td><td>isolate / hide / show all / back</td></tr>
+          <tr><td>Z / F</td><td>zoom to selection / fit</td></tr>
+          <tr><td>5</td><td>perspective or parallel projection</td></tr>
+          <tr><td>E / N / P</td><td>extruded view / nodes / point elements</td></tr>
+          <tr><td>PgUp / PgDn</td><td>plan of the next level</td></tr>
+          <tr><td>/ · O · Esc</td><td>search · open · clear selection</td></tr>
+        </table>
+      </section>
+    </div>
+    <div class="tab" id="tab-defs" hidden>
+      <section>
+        <h2>Definitions</h2>
+        <div id="defs-list" class="tables"></div>
+        <p class="note">Opens a table under the view: sort by a column, filter the rows, click a row for the full definition.
+        From an element the links lead to its class, section and materials.</p>
+      </section>
+    </div>
+    <div class="tab" id="tab-checks" hidden>
+      <section>
+        <h2>Model checks</h2>
+        <div id="checks"></div>
+      </section>
+      <section>
+        <h2>Tables</h2>
+        <div id="tables" class="tables"></div>
+      </section>
+    </div>
   </aside>
 
-  <div id="viewport">
-    <canvas id="canvas"></canvas>
-    <div id="hover" class="hover" hidden></div>
-    <div id="drop-hint" class="drop-hint">
-      <p class="big">Drop a SeismoStruct model here</p>
-      <p><code>.spf</code> project file, or an <code>.xml</code> export (also zipped)</p>
-      <p><button class="primary">Choose file…</button></p>
-      <p class="small">The file is read inside this page. It is not uploaded or sent anywhere.<br>
-      OpenSeesPy <code>.py</code> scripts need the desktop app (<code>python -m seismoview</code>).</p>
+  <div id="center">
+    <div id="viewport">
+      <canvas id="canvas"></canvas>
+      <canvas id="label-canvas"></canvas>
+      <svg id="draw-svg"><line id="draw-line" visibility="hidden"/></svg>
+      <div id="selbox" class="selbox" hidden></div>
+      <div id="selbar" class="selbar" hidden>
+        <span id="sel-count">Nothing selected</span>
+        <button id="sb-isolate" title="Show only the selected elements (I)">Isolate</button>
+        <button id="sb-hide" title="Hide the selected elements (H)">Hide</button>
+        <button id="sb-showall" title="Show hidden and isolated elements again (U)">Show all</button>
+        <button id="sb-invert" title="Select the shown elements that are not selected">Invert</button>
+        <button id="sb-zoom" title="Zoom to the selection (Z)">Zoom to</button>
+        <button id="sb-back" title="Undo the last isolate, hide or show all (B)">Back</button>
+      </div>
+      <div id="viewbar" class="viewbar" hidden>
+        <b id="vb-title"></b>
+        <span id="vb-plan"><button id="plan-down" title="Level below (PgDn)">▼</button><select id="plan-level"></select><button id="plan-up" title="Level above (PgUp)">▲</button></span>
+        <span id="vb-sub" class="muted"></span>
+        <button id="vb-exit" title="Back to the range before this view">Exit</button>
+      </div>
+      <div id="scalebar" class="scalebar" hidden><div class="bar"></div><span></span></div>
+      <div id="hover" class="hover" hidden></div>
+      <div id="drop-hint" class="drop-hint">
+        <p class="big">Drop a SeismoStruct model here</p>
+        <p><code>.spf</code> project file, or an <code>.xml</code> export (also zipped)</p>
+        <p><button class="primary">Choose file…</button></p>
+        <p class="small">The file is read inside this page. It is not uploaded or sent anywhere.<br>
+        OpenSeesPy <code>.py</code> scripts need the desktop app (<code>python -m seismoview</code>).</p>
+      </div>
+      <div id="status" class="status">Open a .spf or .xml model to start.</div>
     </div>
-    <div id="status" class="status">Open a .spf or .xml model to start.</div>
+    <div id="drawer" class="drawer" hidden>
+      <div class="drawer-head">
+        <div class="views seg" id="drawer-tabs"></div>
+        <input id="drawer-filter" type="search" placeholder="Filter rows" spellcheck="false">
+        <span id="drawer-count" class="muted"></span>
+        <button id="drawer-close" title="Close the table">✕</button>
+      </div>
+      <div class="drawer-body"><table id="drawer-table" class="dtable"></table></div>
+    </div>
   </div>
 
   <aside id="right">
@@ -89,14 +243,32 @@
       <button id="btn-clear" title="Clear selection (Esc)" hidden>Clear</button>
     </div>
     <div id="props" class="props">
-      <p class="hint">Click a node, element, support, constraint or load in the view, or search by name.<br>
-      Repeated clicks on the same spot cycle through overlapping items.</p>
+      <p class="hint">Click a node, element, support, constraint or load in the view, or search by name.
+      Ctrl+click adds to the selection; Shift+drag selects with a box. More in the Select tab.</p>
       <p class="hint legend-status"><span class="badge inf">unverified</span> value read at a position inferred from
       the file layout but not yet confirmed against an XML export.<br>
       <span class="badge raw">raw</span> bytes not decoded yet.</p>
     </div>
   </aside>
 </main>
+
+<dialog id="prefix-dlg">
+  <form method="dialog" id="prefix-form">
+    <h2>Member types from element names</h2>
+    <p class="small">An element whose name starts with a prefix gets its type; the longest prefix wins, and a letter must not
+    follow the prefix (RA does not match RAMP1). Names that match no prefix get a type from their geometry, marked
+    “guessed”. The table is saved in this browser.</p>
+    <table class="prefix"><thead><tr><th>Prefix</th><th>Member type</th><th></th></tr></thead><tbody id="prefix-rows"></tbody></table>
+    <datalist id="kind-names"></datalist>
+    <div class="row">
+      <button type="button" id="prefix-add">Add row</button>
+      <button type="button" id="prefix-reset">Default table</button>
+      <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="save" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
 
 <dialog id="open-dlg">
   <form method="dialog" id="open-form">

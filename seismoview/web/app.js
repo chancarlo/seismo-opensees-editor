@@ -1,6 +1,10 @@
-// SeismoView front end: 3D view, picking, search and property panel.
+// SeismoView front end: 3D view, selection and isolation, ranges, plans and
+// elevations, definitions, model checks and the property panel.  Shared by the
+// local server page (index.html) and the browser-only page (standalone.html).
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
+import * as AN from './analysis.js';
+import { sectionSvg } from './sectionsvg.js';
 
 // ------------------------------------------------------------------ session
 // LOCAL mode (standalone page / artifact): files are parsed in the page, no server.
@@ -37,6 +41,16 @@ async function api(path, body) {
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const V3 = THREE.Vector3;
+// settings kept in this browser (prefix table, edited levels)
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } },
+  set(k, v) {
+    try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage unavailable */ }
+  },
+};
+const fmtNum = (v) => (Number.isInteger(v) ? String(v) : String(+(+v).toPrecision(6)));
+function status(msg) { $('status').textContent = msg; }
 
 // ------------------------------------------------------------------ three.js setup
 const canvas = $('canvas');
@@ -45,7 +59,10 @@ renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setClearColor(0x16191d);
 renderer.autoClear = false;
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
+const FOV = 40, TAN_HALF = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+const perspCam = new THREE.PerspectiveCamera(FOV, 1, 0.01, 1000);
+const orthoCam = new THREE.OrthographicCamera(-1, 1, 1, -1, -1, 1);
+let camera = perspCam, proj = 'persp';
 let controls = null;
 
 // axis triad in the lower-left corner
@@ -61,7 +78,7 @@ for (const [txt, pos, col] of [['X', [1.25, 0, 0], '#ff6b6b'], ['Y', [0, 1.25, 0
 }
 
 function makeControls() {
-  const target = controls ? controls.target.clone() : new THREE.Vector3();
+  const target = controls ? controls.target.clone() : new V3();
   if (controls) controls.dispose();
   controls = new OrbitControls(camera, canvas);
   controls.target.copy(target);
@@ -95,18 +112,48 @@ function glyph(kind) {
 const GLYPH = Object.fromEntries(['square', 'triangle', 'diamond', 'ring', 'xbox', 'disc'].map((k) => [k, glyph(k)]));
 const GLYPH_CHAR = { square: '■', triangle: '▲', diamond: '◆', ring: '○', xbox: '⊠', disc: '◉', dot: '●', arrow: '➜', line: '━' };
 
+// Symbols are depth tested, but drawn LIFT model units nearer the camera, so a
+// symbol at a node inside an extruded member still shows while symbols behind
+// members are hidden.  "Show symbols through members" turns the depth test off.
+const LIFT = { value: 0 };
+let solidLift = 0;
+const symbolMats = new Set();
+let showThrough = false;
+function liftMaterial(mat) {
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uLift = LIFT;
+    sh.vertexShader = 'uniform float uLift;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+  if (uLift > 0.0) {
+    vec4 mvL = mvPosition;
+    if (isPerspectiveMatrix(projectionMatrix)) { float dL = length(mvL.xyz); mvL.xyz *= max(0.0, dL - uLift) / max(dL, 1e-9); }
+    else mvL.z += uLift;
+    gl_Position = projectionMatrix * mvL;
+  }`);
+  };
+  mat.customProgramCacheKey = () => 'lift';
+  return mat;
+}
+function symbolMaterial(mat) {
+  mat.depthTest = !showThrough;
+  symbolMats.add(mat);
+  return mat;
+}
 function pointsObj(pos, color, tex, size) {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  // symbols stay visible inside extruded members
-  const o = new THREE.Points(g, new THREE.PointsMaterial({
-    size, sizeAttenuation: false, color, map: tex, alphaTest: 0.5, transparent: true, depthTest: false }));
-  return o;
+  return new THREE.Points(g, symbolMaterial(liftMaterial(new THREE.PointsMaterial({
+    size, sizeAttenuation: false, color, map: tex, alphaTest: 0.5, transparent: true }))));
 }
-function linesObj(pos, color, opacity = 1) {
+function linesObj(pos, color, opacity = 1, symbol = false) {
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity }));
+  const mat = new THREE.LineBasicMaterial({ color, transparent: opacity < 1, opacity });
+  return new THREE.LineSegments(g, symbol ? symbolMaterial(mat) : mat);
+}
+function setShowThrough(v) {
+  showThrough = v;
+  for (const m of symbolMats) { m.depthTest = !v; m.needsUpdate = true; }
+  requestRender();
 }
 
 // lighting for the extruded view (a head light that follows the camera)
@@ -118,81 +165,130 @@ const PALETTE = ['#4e9fe5', '#e5864e', '#7ccf6a', '#d36ad3', '#e5c84e', '#4ed3c6
   '#b5d34e', '#f09bd0', '#8fb3c9', '#c9a27a'];
 
 // ------------------------------------------------------------------ model state
-let G = null;                 // geometry payload from the server
-let P = null;                 // Float32Array of node positions (centred)
-let center = new THREE.Vector3();
+let G = null;                 // geometry payload (Model.geometry() in model.py)
+let P = null;                 // Float32Array of node positions, centred (P = xyz - center)
+let NN = 0, NE = 0;
+const center = new V3();
 let radius = 1;
-let typeVisible = [];
-let typeColors = [];
+let UI = 2;                   // index of the vertical axis (2: z up, 1: y up)
+let lengthUnit = '';
+let typeVisible = [], typeColors = [];
+let MK = null;                // member types: {kind, kinds: [{name, color, n, guessed}], guessed}
+let kindVisible = [];
+let isSlab = null;            // Uint8Array per element: member type is a slab strip
+let hiddenE = null;           // Uint8Array per element: hidden by the user
+let isoE = null;              // Uint8Array per element while a selection is isolated, else null
+let visStack = [];            // earlier {hidden, iso} for "Back"
+let elemVis = null, nodeVis = null;   // final visibility per element / node
+let visFilterOn = false;      // some elements are not shown: nodes and overlays are filtered too
+let elemCent = null;          // element centroids (centred)
+let nodeElemCount = null;
 let objs = {};                // three.js objects of the current model
-let segElem = null;           // segment -> element index
-let segNodes = null;          // segment -> [n0, n1] (flat)
-let triElem = null, triNodes = null;
-let pointElems = [];          // elements drawn as points (1 node)
-let zeroElems = [];           // 2-node elements of zero length (links, springs): drawn as a symbol
-let layers = [];              // supports, constraints, loads, ...: {group, label, color, glyph, obj, pick, n, visible}
+let segElem = null, segNodes = null, triElem = null, triNodes = null;
+let pointElems = [], zeroElems = [], zeroE = null;
+let layers = [];              // overlays: {group, label, color, glyph, obj, pick, n, note, vis: {lines, solid}, own, ...}
 let viewMode = 'lines';       // 'lines' | 'solid'
 let hasSolid = null;          // Uint8Array per element: extruded shape available
-let solidTri = null;          // per triangle of the extruded mesh (current index): element index
-let solidTriAll = null, solidIndexAll = null;
-let sel = null;               // {kind, i}
+let solidTri = null;          // per triangle of the current solid index: element
+let solidTriAll = null, solidIndexAll = null, solidEdgeElem = null, solidVertElem = null;
+let solidMembers = null;      // per extruded member: element, end points, outline corners (for cut faces)
+let capElem = null;
+let slabMode = 'solid';       // 'solid' | 'see' | 'outline' | 'hidden'
+let colorBy = 'kind';
+let LV = { levels: [], source: 'none', tol: 1e-6, detected: [] };
+let levelClr = [];            // per level: half the depth of its floor members (range limits at a level include them)
+let GRIDS = [], CHECKS = [];
+let selItems = [], selKeys = new Set(), selElem = null;
+let inspecting = null;        // definition or table shown in the property panel: {kind, i}
 let lastPick = null;          // for cycling through overlapping items
+let labelMode = 'off', labelItems = null;
+// range: limits on the vertical axis ({z, level, side}: side -1 / +1 moves a level
+// limit down / up by the level's clearance), a plan box and an elevation slice
+const range = { mode: 'clip', lo: null, hi: null, box: [[null, null], [null, null]], slice: null };
+let HS = [];                  // half-spaces of the range: keep n.p <= c (centred coordinates)
+let clipPlanes = [];
+let regionEps = 1e-9;
+let special = null;           // plan or elevation view: {kind: 'plan', k} | {kind: 'elev', title}
+let savedView = null;         // range and slab display before the plan / elevation view
+let drawing = null;           // drawing a section line: {pts: [], z}
+
+const elemKey = (kind, i) => kind + ':' + i;
+const upVec = () => { const u = [0, 0, 0]; u[UI] = 1; return u; };
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const absZ = (zc) => zc + center.getComponent(UI);   // centred -> model coordinate on the vertical axis
 
 function clearScene() {
-  for (const o of Object.values(objs).concat(layers.map((l) => l.obj))) {
+  const all = Object.values(objs).concat(layers.map((l) => l.obj));
+  for (const o of new Set(all)) {
     if (!o) continue;
     scene.remove(o);
     o.geometry?.dispose();
-    o.material?.dispose();
+    for (const m of [].concat(o.material || [])) m.dispose();
   }
-  objs = {}; layers = [];
-  solidTri = solidTriAll = solidIndexAll = null;
+  objs = {}; layers = []; symbolMats.clear();
+  solidTri = solidTriAll = solidIndexAll = solidEdgeElem = solidVertElem = solidMembers = capElem = null;
 }
 
-function buildScene(geo) {
+function buildScene(geo, up = null) {
   clearScene();
   G = geo;
   const xyz = geo.nodes.xyz;
-  const nn = geo.nodes.names.length;
+  NN = geo.nodes.names.length;
+  const E = geo.elements;
+  NE = E.names.length;
+  UI = AN.upIndex(up || (geo.up === 'y' ? 'y' : 'z'));
+  $('up-axis').value = UI === 1 ? 'y' : 'z';
+  lengthUnit = String((geo.info || []).find((r) => /^Length_Unit$/i.test(r.k))?.v ?? '');
   // bounding box and centre (positions are stored centred for float precision)
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < nn; i++) for (let k = 0; k < 3; k++) {
+  for (let i = 0; i < NN; i++) for (let k = 0; k < 3; k++) {
     const v = Number(xyz[3 * i + k]);
     if (Number.isFinite(v)) { if (v < min[k]) min[k] = v; if (v > max[k]) max[k] = v; }
   }
-  if (!nn) { min.fill(0); max.fill(1); }
+  if (!NN) { min.fill(0); max.fill(1); }
   center.set((min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2);
   radius = Math.max(1e-6, 0.5 * Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]));
-  P = new Float32Array(nn * 3);
-  for (let i = 0; i < nn; i++) {
+  regionEps = radius * 1e-6;
+  P = new Float32Array(NN * 3);
+  for (let i = 0; i < NN; i++) {
     P[3 * i] = xyz[3 * i] - center.x; P[3 * i + 1] = xyz[3 * i + 1] - center.y; P[3 * i + 2] = xyz[3 * i + 2] - center.z;
   }
-  const E = geo.elements;
-  const ne = E.names.length;
   typeVisible = E.types.map(() => true);
-  const typeColor = E.types.map((_, t) => new THREE.Color(PALETTE[t % PALETTE.length]));
+  typeColors = E.types.map((_, t) => new THREE.Color(PALETTE[t % PALETTE.length]));
+  hiddenE = new Uint8Array(NE); isoE = null; visStack = [];
+  elemVis = new Uint8Array(NE).fill(1); nodeVis = new Uint8Array(NN).fill(1); visFilterOn = false;
+  selElem = new Uint8Array(NE); selItems = []; selKeys = new Set(); inspecting = null;
+  range.lo = range.hi = range.slice = null; range.box = [[null, null], [null, null]];
+  special = savedView = drawing = null; HS = []; clipPlanes = [];
+  elemCent = new Float32Array(NE * 3); nodeElemCount = new Int32Array(NN);
+  for (let e = 0; e < NE; e++) {
+    const a = E.offsets[e], b = E.offsets[e + 1];
+    for (let j = a; j < b; j++) {
+      const n = E.conn[j]; nodeElemCount[n]++;
+      for (let k = 0; k < 3; k++) elemCent[3 * e + k] += P[3 * n + k] / (b - a);
+    }
+  }
 
   // count segments / triangles / point elements
   let nseg = 0, ntri = 0;
-  pointElems = []; zeroElems = [];
+  pointElems = []; zeroElems = []; zeroE = new Uint8Array(NE);
   const isZero = (e) => {
     const a = E.conn[E.offsets[e]], b = E.conn[E.offsets[e] + 1];
     return a === b || (P[3 * a] === P[3 * b] && P[3 * a + 1] === P[3 * b + 1] && P[3 * a + 2] === P[3 * b + 2]);
   };
-  const zero = new Uint8Array(ne);
-  for (let e = 0; e < ne; e++) {
+  for (let e = 0; e < NE; e++) {
     const k = E.offsets[e + 1] - E.offsets[e];
     if (k === 1) pointElems.push(e);
-    else if (k === 2 && isZero(e)) { zeroElems.push(e); zero[e] = 1; }
+    else if (k === 2 && isZero(e)) { zeroElems.push(e); zeroE[e] = 1; }
     else if (k === 2) nseg += 1;
     else if (k > 2) { nseg += k; ntri += k - 2; }
   }
   segElem = new Int32Array(nseg); segNodes = new Int32Array(nseg * 2);
   triElem = new Int32Array(ntri); triNodes = new Int32Array(ntri * 3);
   let s = 0, t = 0;
-  for (let e = 0; e < ne; e++) {
+  for (let e = 0; e < NE; e++) {
     const a = E.offsets[e], b = E.offsets[e + 1], k = b - a;
-    if (k === 2 && !zero[e]) { segElem[s] = e; segNodes[2 * s] = E.conn[a]; segNodes[2 * s + 1] = E.conn[a + 1]; s++; }
+    if (k === 2 && !zeroE[e]) { segElem[s] = e; segNodes[2 * s] = E.conn[a]; segNodes[2 * s + 1] = E.conn[a + 1]; s++; }
     else if (k > 2) {
       for (let j = 0; j < k; j++) {
         segElem[s] = e; segNodes[2 * s] = E.conn[a + j]; segNodes[2 * s + 1] = E.conn[a + (j + 1) % k]; s++;
@@ -202,165 +298,302 @@ function buildScene(geo) {
       }
     }
   }
-  // lines (non-indexed so each segment carries its element's colour)
-  const lp = new Float32Array(nseg * 6), lc = new Float32Array(nseg * 6);
+  // lines (non-indexed so each segment carries its element's colour; colours set by applyColors)
+  const lp = new Float32Array(nseg * 6);
   for (let i = 0; i < nseg; i++) {
-    const c = typeColor[E.type[segElem[i]]];
-    for (let j = 0; j < 2; j++) {
-      const n = segNodes[2 * i + j];
-      lp.set(P.subarray(3 * n, 3 * n + 3), 6 * i + 3 * j);
-      lc[6 * i + 3 * j] = c.r; lc[6 * i + 3 * j + 1] = c.g; lc[6 * i + 3 * j + 2] = c.b;
-    }
+    for (let j = 0; j < 2; j++) { const n = segNodes[2 * i + j]; lp.set(P.subarray(3 * n, 3 * n + 3), 6 * i + 3 * j); }
   }
   const lg = new THREE.BufferGeometry();
   lg.setAttribute('position', new THREE.BufferAttribute(lp, 3));
-  lg.setAttribute('color', new THREE.BufferAttribute(lc, 3));
+  lg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nseg * 6), 3));
   objs.lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ vertexColors: true }));
   scene.add(objs.lines);
 
   if (ntri) {
-    const tp = new Float32Array(ntri * 9), tc = new Float32Array(ntri * 9);
+    const tp = new Float32Array(ntri * 9);
     for (let i = 0; i < ntri; i++) {
-      const c = typeColor[E.type[triElem[i]]];
-      for (let j = 0; j < 3; j++) {
-        const n = triNodes[3 * i + j];
-        tp.set(P.subarray(3 * n, 3 * n + 3), 9 * i + 3 * j);
-        tc[9 * i + 3 * j] = c.r; tc[9 * i + 3 * j + 1] = c.g; tc[9 * i + 3 * j + 2] = c.b;
-      }
+      for (let j = 0; j < 3; j++) { const n = triNodes[3 * i + j]; tp.set(P.subarray(3 * n, 3 * n + 3), 9 * i + 3 * j); }
     }
     const tg = new THREE.BufferGeometry();
     tg.setAttribute('position', new THREE.BufferAttribute(tp, 3));
-    tg.setAttribute('color', new THREE.BufferAttribute(tc, 3));
+    tg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(ntri * 9), 3));
     objs.faces = new THREE.Mesh(tg, new THREE.MeshBasicMaterial({
       vertexColors: true, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false }));
     scene.add(objs.faces);
   }
-
-  if (pointElems.length) {
-    const pp = new Float32Array(pointElems.length * 3), pc = new Float32Array(pointElems.length * 3);
-    pointElems.forEach((e, i) => {
-      const n = E.conn[E.offsets[e]];
-      pp.set(P.subarray(3 * n, 3 * n + 3), 3 * i);
-      const c = typeColor[E.type[e]]; pc[3 * i] = c.r; pc[3 * i + 1] = c.g; pc[3 * i + 2] = c.b;
-    });
+  const symbolPoints = (elems, tex, size) => {
+    const pp = new Float32Array(elems.length * 3);
+    elems.forEach((e, i) => { const n = E.conn[E.offsets[e]]; pp.set(P.subarray(3 * n, 3 * n + 3), 3 * i); });
     const pg = new THREE.BufferGeometry();
     pg.setAttribute('position', new THREE.BufferAttribute(pp, 3));
-    pg.setAttribute('color', new THREE.BufferAttribute(pc, 3));
-    objs.pointElems = new THREE.Points(pg, new THREE.PointsMaterial({
-      size: 11, sizeAttenuation: false, vertexColors: true, map: DOT, alphaTest: 0.5, transparent: true }));
-    scene.add(objs.pointElems);
-  }
+    pg.setAttribute('color', new THREE.BufferAttribute(new Float32Array(elems.length * 3), 3));
+    const o = new THREE.Points(pg, symbolMaterial(liftMaterial(new THREE.PointsMaterial({
+      size, sizeAttenuation: false, vertexColors: true, map: tex, alphaTest: 0.5, transparent: true }))));
+    o.renderOrder = 5;
+    scene.add(o);
+    return o;
+  };
+  if (pointElems.length) objs.pointElems = symbolPoints(pointElems, DOT, 11);
+  if (zeroElems.length) objs.zeroElems = symbolPoints(zeroElems, GLYPH.xbox, 13);
 
-  if (zeroElems.length) {
-    const pp = new Float32Array(zeroElems.length * 3), pc = new Float32Array(zeroElems.length * 3);
-    zeroElems.forEach((e, i) => {
-      const n = E.conn[E.offsets[e]];
-      pp.set(P.subarray(3 * n, 3 * n + 3), 3 * i);
-      const c = typeColor[E.type[e]]; pc[3 * i] = c.r; pc[3 * i + 1] = c.g; pc[3 * i + 2] = c.b;
-    });
-    const pg = new THREE.BufferGeometry();
-    pg.setAttribute('position', new THREE.BufferAttribute(pp, 3));
-    pg.setAttribute('color', new THREE.BufferAttribute(pc, 3));
-    objs.zeroElems = new THREE.Points(pg, new THREE.PointsMaterial({
-      size: 13, sizeAttenuation: false, vertexColors: true, map: GLYPH.xbox, alphaTest: 0.5, transparent: true }));
-    scene.add(objs.zeroElems);
-  }
-
-  // extruded shapes available?
-  hasSolid = new Uint8Array(ne);
+  hasSolid = new Uint8Array(NE);
   for (const e of (geo.solid?.elems || [])) hasSolid[e] = 1;
-  typeColors = typeColor;
-  buildLayers(geo);
+  solidLift = liftFromSections();
 
   const ng = new THREE.BufferGeometry();
   ng.setAttribute('position', new THREE.BufferAttribute(P, 3));
   objs.nodes = new THREE.Points(ng, new THREE.PointsMaterial({
     size: 4, sizeAttenuation: false, color: 0xb8c0ca, map: DOT, alphaTest: 0.5, transparent: true }));
-  objs.nodes.visible = $('show-nodes').checked;
   scene.add(objs.nodes);
+
+  analyse();
+  buildLayers(geo);
   // nodes and one-node elements head the layer list, so points can be switched off like any overlay
+  const nodesOn = $('show-nodes').checked;
   const pts = [{ group: 'Points', label: 'Nodes', color: '#b8c0ca', glyph: 'dot', obj: objs.nodes, pick: null,
-    n: nn, note: '', visible: objs.nodes.visible, key: 'nodes' }];
+    n: NN, note: '', vis: { lines: nodesOn, solid: nodesOn }, key: 'nodes' }];
   if (pointElems.length) {
     pts.push({ group: 'Points', label: 'Point elements (one node, e.g. lumped masses)', color: '#d8dde4', glyph: 'dot',
-      obj: objs.pointElems, pick: null, n: pointElems.length, note: 'drawn as ● in their element type colour',
-      visible: true, key: 'pointElems' });
+      obj: objs.pointElems, pick: null, n: pointElems.length, note: 'drawn as ● in their element colour',
+      vis: { lines: true, solid: true }, key: 'pointElems' });
   }
   layers.unshift(...pts);
 
-  camera.near = radius / 1000; camera.far = radius * 200; camera.updateProjectionMatrix();
-  $('up-axis').value = geo.up === 'y' ? 'y' : 'z';
-  setUp($('up-axis').value, false);
+  perspCam.near = radius / 1000; perspCam.far = radius * 200; perspCam.updateProjectionMatrix();
+  orthoCam.near = -radius * 100; orthoCam.far = radius * 100;
+  setUpVectors();
   setView('iso');
-  buildLegend(typeColor);
+  buildLegend();
+  buildKindLegend();
   buildLayerLegend();
+  computeHS();
   setMode(viewMode, false);
   applyColors();
 }
 
-function applyVisibility() {
+// symbol lift: a little more than half the thickness of most extruded members
+function liftFromSections() {
+  const S = G.solid;
+  if (!S || !S.elems.length) return radius * 0.005;
+  const v = S.prof.map((p) => {
+    const pr = S.profiles[p];
+    return pr ? (pr.shape === 'circle' ? pr.d / 2 : Math.min(pr.h, pr.b) / 2) : 0;
+  }).sort((a, b) => a - b);
+  return 1.25 * v[Math.min(v.length - 1, Math.floor(0.9 * v.length))] || radius * 0.005;
+}
+
+// ------------------------------------------------------------------ analysis: member types, levels, grids, checks
+function prefixTable() {
+  const t = store.get('seismoview-prefixes');
+  return Array.isArray(t) && t.every((r) => Array.isArray(r) && r.length === 2) ? t : AN.DEFAULT_PREFIXES;
+}
+
+function computeKinds() {
+  MK = AN.memberKinds(G, UI, prefixTable());
+  kindVisible = MK.kinds.map(() => true);
+  isSlab = new Uint8Array(NE);
+  const slab = new Set(MK.kinds.map((k, i) => (/slab/i.test(k.name) ? i : -1)).filter((i) => i >= 0));
+  for (let e = 0; e < NE; e++) if (slab.has(MK.kind[e])) isSlab[e] = 1;
+}
+
+function levelKey() {
+  return `seismoview-levels:${String(G.path).split(/[\\/]/).pop()}:${NN}:${NE}:${UI}`;
+}
+
+function analyse() {
+  computeKinds();
+  const det = AN.detectLevels(G, UI);
+  LV = { levels: det.levels.map((l) => ({ ...l })), source: det.source, tol: det.tol, detected: det.levels, edited: false };
+  const saved = store.get(levelKey());
+  if (Array.isArray(saved) && saved.length) {
+    LV.levels = saved.filter((l) => Number.isFinite(+l.z)).map((l) => ({ z: +l.z, name: String(l.name ?? ''), base: !!l.base, source: 'edited' }));
+    LV.edited = true;
+  }
+  LV.levels.sort((a, b) => a.z - b.z);
+  computeClearances();
+  GRIDS = AN.detectGrids(G, UI);
+  CHECKS = AN.modelChecks(G, UI, MK);
+}
+
+// Range limits at a level sit above (or below) it by half the depth of the
+// floor's horizontal members, so "up to L5" keeps L5's beams and slabs whole.
+function computeClearances() {
+  const L = LV.levels, S = G.solid, E = G.elements, xyz = G.nodes.xyz;
+  const hz = [], hh = [];
+  const tol = Math.max(LV.tol * 10, radius * 1e-6);
+  if (S) {
+    S.elems.forEach((e, k) => {
+      if (E.offsets[e + 1] - E.offsets[e] !== 2) return;
+      const a = E.conn[E.offsets[e]], b = E.conn[E.offsets[e] + 1];
+      const za = xyz[3 * a + UI], zb = xyz[3 * b + UI];
+      if (Math.abs(za - zb) > tol || a === b) return;
+      const pr = S.profiles[S.prof[k]];
+      if (!pr) return;
+      const hu = Math.abs(S.dir[3 * k + UI]);
+      hz.push(za);
+      hh.push(pr.shape === 'circle' ? pr.d / 2 : 0.5 * (hu * pr.h + Math.sqrt(Math.max(0, 1 - hu * hu)) * pr.b));
+    });
+  }
+  levelClr = L.map((lv, i) => {
+    let m = 0;
+    for (let j = 0; j < hz.length; j++) if (Math.abs(hz[j] - lv.z) <= tol && hh[j] > m) m = hh[j];
+    const below = i > 0 ? lv.z - L[i - 1].z : Infinity, above = i < L.length - 1 ? L[i + 1].z - lv.z : Infinity;
+    const storey = Math.min(below, above);
+    const ref = Number.isFinite(storey) ? storey : radius * 0.1;
+    return Math.min(Math.max(m * 1.02, 0.02 * ref), 0.45 * ref);
+  });
+}
+
+function levelNear(z, tol) {   // index of the level at model height z, or -1
+  let best = -1, bd = tol ?? Math.max(LV.tol * 10, radius * 1e-6);
+  LV.levels.forEach((l, k) => { const d = Math.abs(l.z - z); if (d <= bd) { bd = d; best = k; } });
+  return best;
+}
+
+function storeyText(z) {   // where a model height lies among the levels
+  const L = LV.levels;
+  if (!L.length) return '';
+  for (let k = 0; k < L.length; k++) if (Math.abs(z - L[k].z) <= levelClr[k]) return `at ${L[k].name}`;
+  if (z < L[0].z) return `below ${L[0].name}`;
+  for (let k = 0; k < L.length - 1; k++) if (z < L[k + 1].z) return `storey ${L[k].name}–${L[k + 1].name}`;
+  return `above ${L[L.length - 1].name}`;
+}
+
+// ------------------------------------------------------------------ range (clip / filter)
+function boundZ(b) {
+  if (!b) return null;
+  return b.z + (b.level !== null && b.level !== undefined && b.side ? b.side * (levelClr[b.level] ?? 0) : 0);
+}
+
+function computeHS() {
+  HS = [];
   if (!G) return;
-  const E = G.elements;
-  // lines: rebuild the index of visible segments
-  const idx = [];
-  const solidOn = viewMode === 'solid' && !!objs.solid;
-  for (let i = 0; i < segElem.length; i++) {
-    const e = segElem[i];
-    if (typeVisible[E.type[e]] && !(solidOn && hasSolid[e])) idx.push(2 * i, 2 * i + 1);
+  const up = upVec(), cz = center.getComponent(UI);
+  const zlo = boundZ(range.lo), zhi = boundZ(range.hi);
+  if (zlo !== null) HS.push({ n: up.map((v) => -v), c: -(zlo - cz) });
+  if (zhi !== null) HS.push({ n: up, c: zhi - cz });
+  const pa = AN.planAxes(UI);
+  range.box.forEach(([lo, hi], j) => {
+    const e = [0, 0, 0]; e[pa[j]] = 1;
+    const c0 = center.getComponent(pa[j]);
+    if (lo !== null) HS.push({ n: e.map((v) => -v), c: -(lo - c0) });
+    if (hi !== null) HS.push({ n: e, c: hi - c0 });
+  });
+  if (range.slice) {
+    const { p0, m, half } = range.slice;
+    const d0 = m[0] * p0[0] + m[1] * p0[1] + m[2] * p0[2];
+    HS.push({ n: m.slice(), c: d0 + half }, { n: m.map((v) => -v), c: -(d0 - half) });
   }
-  objs.lines.geometry.setIndex(idx.length === segElem.length * 2 ? null : idx);
-  if (objs.faces) {
-    const t = [];
-    for (let i = 0; i < triElem.length; i++) if (typeVisible[E.type[triElem[i]]]) t.push(3 * i, 3 * i + 1, 3 * i + 2);
-    objs.faces.geometry.setIndex(t.length === triElem.length * 3 ? null : t);
+  clipPlanes = range.mode === 'clip'
+    ? HS.map((h) => new THREE.Plane(new V3(-h.n[0], -h.n[1], -h.n[2]), h.c + regionEps * 10)) : [];
+}
+
+function inRegion(x, y, z, eps = regionEps) {
+  for (const h of HS) if (h.n[0] * x + h.n[1] * y + h.n[2] * z > h.c + eps) return false;
+  return true;
+}
+const inRegionNode = (n) => inRegion(P[3 * n], P[3 * n + 1], P[3 * n + 2]);
+const clipOn = () => range.mode === 'clip' && HS.length > 0;
+const filterOn = () => range.mode === 'filter' && HS.length > 0;
+
+// part [t0, t1] of segment a-b inside the clip region (t0 > t1: none)
+function clipSegT(a, b) {
+  let t0 = 0, t1 = 1;
+  for (const h of HS) {
+    const fa = h.n[0] * P[3 * a] + h.n[1] * P[3 * a + 1] + h.n[2] * P[3 * a + 2] - h.c;
+    const fb = h.n[0] * P[3 * b] + h.n[1] * P[3 * b + 1] + h.n[2] * P[3 * b + 2] - h.c;
+    if (fa > regionEps && fb > regionEps) return [1, 0];
+    if (fa > regionEps) t0 = Math.max(t0, fa / (fa - fb));
+    else if (fb > regionEps) t1 = Math.min(t1, fa / (fa - fb));
   }
-  if (objs.pointElems) {
-    const t = [];
-    pointElems.forEach((e, i) => { if (typeVisible[E.type[e]]) t.push(i); });
-    objs.pointElems.geometry.setIndex(t.length === pointElems.length ? null : t);
+  return [t0, t1];
+}
+
+// ------------------------------------------------------------------ visibility
+const slabHiddenNow = () => viewMode === 'solid' && !!objs.solid && slabMode === 'hidden';
+const elemShown = (e) => elemVis[e] === 1 && !(isSlab[e] && hasSolid[e] && slabHiddenNow());
+
+function computeVisibility() {
+  const E = G.elements, filt = filterOn();
+  const typesOff = typeVisible.some((v) => !v), kindsOff = kindVisible.some((v) => !v);
+  let anyHidden = false;
+  for (let e = 0; e < NE; e++) {
+    let v = typeVisible[E.type[e]] && kindVisible[MK.kind[e]] && !hiddenE[e] && (!isoE || isoE[e] === 1);
+    if (hiddenE[e]) anyHidden = true;
+    if (v && filt) v = inRegion(elemCent[3 * e], elemCent[3 * e + 1], elemCent[3 * e + 2]);
+    elemVis[e] = v ? 1 : 0;
   }
-  if (objs.zeroElems) {
-    const t = [];
-    zeroElems.forEach((e, i) => { if (typeVisible[E.type[e]]) t.push(i); });
-    objs.zeroElems.geometry.setIndex(t.length === zeroElems.length ? null : t);
+  visFilterOn = !!isoE || anyHidden || typesOff || kindsOff || filt || slabHiddenNow();
+  if (!visFilterOn) { nodeVis.fill(1); return; }
+  nodeVis.fill(0);
+  for (let e = 0; e < NE; e++) {
+    if (!elemShown(e)) continue;
+    for (let j = E.offsets[e]; j < E.offsets[e + 1]; j++) nodeVis[E.conn[j]] = 1;
   }
-  if (objs.solid) {
-    const all = typeVisible.every(Boolean);
-    if (all) { objs.solid.geometry.setIndex(new THREE.BufferAttribute(solidIndexAll, 1)); solidTri = solidTriAll; }
-    else {
-      let n = 0;
-      for (let i = 0; i < solidTriAll.length; i++) if (typeVisible[E.type[solidTriAll[i]]]) n++;
-      const ix = new Uint32Array(n * 3), te = new Int32Array(n);
-      for (let i = 0, j = 0; i < solidTriAll.length; i++) {
-        if (!typeVisible[E.type[solidTriAll[i]]]) continue;
-        ix[3 * j] = solidIndexAll[3 * i]; ix[3 * j + 1] = solidIndexAll[3 * i + 1]; ix[3 * j + 2] = solidIndexAll[3 * i + 2];
-        te[j++] = solidTriAll[i];
-      }
-      objs.solid.geometry.setIndex(new THREE.BufferAttribute(ix, 1)); solidTri = te;
+  for (let n = 0; n < NN; n++) {
+    if (!nodeElemCount[n]) nodeVis[n] = isoE ? 0 : 1;
+    if (filt && nodeVis[n] && !inRegionNode(n)) nodeVis[n] = 0;
+  }
+  // constraint masters (often free nodes) show with their slaves
+  const C = G.constraints;
+  if (C) {
+    for (let k = 0; k < C.master.length; k++) {
+      const m = C.master[k];
+      if (nodeVis[m] || (filt && !inRegionNode(m))) continue;
+      for (let j = C.offsets[k]; j < C.offsets[k + 1]; j++) if (nodeVis[C.slaves[j]]) { nodeVis[m] = 1; break; }
     }
   }
+}
+
+function indexOf(n, keep, unit = 1) {   // index of the kept items (null: all kept)
+  let c = 0;
+  for (let i = 0; i < n; i++) if (keep(i)) c++;
+  if (c === n) return null;
+  const ix = new Uint32Array(c * unit);
+  for (let i = 0, j = 0; i < n; i++) if (keep(i)) for (let u = 0; u < unit; u++) ix[j++] = unit * i + u;
+  return new THREE.BufferAttribute(ix, 1);
+}
+
+function applyVisibility() {
+  if (!G) return;
+  computeVisibility();
+  const solidOn = viewMode === 'solid' && !!objs.solid;
+  objs.lines.geometry.setIndex(indexOf(segElem.length, (i) => {
+    const e = segElem[i];
+    return elemShown(e) && !(solidOn && hasSolid[e]);
+  }, 2));
+  if (objs.faces) objs.faces.geometry.setIndex(indexOf(triElem.length, (i) => elemShown(triElem[i]), 3));
+  if (objs.pointElems) objs.pointElems.geometry.setIndex(indexOf(pointElems.length, (i) => elemShown(pointElems[i])));
+  if (objs.zeroElems) objs.zeroElems.geometry.setIndex(indexOf(zeroElems.length, (i) => elemShown(zeroElems[i])));
+  objs.nodes.geometry.setIndex(visFilterOn ? indexOf(NN, (i) => nodeVis[i] === 1) : null);
+  for (const l of layers) applyLayerFilter(l);
+  rebuildSolidIndex();
+  rebuildCaps();
+  showHighlight();
+  labelItems = null;
+  updateSelBar();
+  updateRangeNote();
   requestRender();
 }
 
+const ownerShown = (l, o) => (l.ownKind === 'elem' ? elemShown(o) : nodeVis[o] === 1);
+function applyLayerFilter(l) {
+  if (!l.own) return;
+  l.obj.geometry.setIndex(visFilterOn ? indexOf(l.own.length, (j) => ownerShown(l, l.own[j]), l.unit) : null);
+}
+
 // ------------------------------------------------------------------ element colours
-let colorBy = 'type';
-let solidVertElem = null;
 const ORIENT_COLORS = [['vertical', new THREE.Color('#4e9fe5')], ['horizontal', new THREE.Color('#e5864e')],
   ['inclined', new THREE.Color('#7ccf6a')]];
 const GREY = new THREE.Color('#6b7380');
+let kindColors = [];
 
 function makeElemColor() {
   const E = G.elements;
+  if (colorBy === 'kind') return (e) => kindColors[MK.kind[e]];
   if (colorBy === 'orient') {
-    const up = $('up-axis').value === 'y' ? 1 : 2;
-    return (e) => {
-      if (E.offsets[e + 1] - E.offsets[e] !== 2) return typeColors[E.type[e]];
-      const a = E.conn[E.offsets[e]], b = E.conn[E.offsets[e] + 1];
-      const d = [0, 1, 2].map((k) => P[3 * b + k] - P[3 * a + k]), L = Math.hypot(...d);
-      if (!L) return typeColors[E.type[e]];
-      const c = Math.abs(d[up]) / L;
-      return ORIENT_COLORS[c > 0.995 ? 0 : c < 0.005 ? 1 : 2][1];
-    };
+    const or = AN.orientations(G, UI);
+    return (e) => (or[e] >= 0 && or[e] <= 2 ? ORIENT_COLORS[or[e]][1] : typeColors[E.type[e]]);
   }
   if (colorBy === 'section') {
     const prof = new Map();
@@ -378,7 +611,8 @@ function makeElemColor() {
 
 function applyColors() {
   if (!G) return;
-  const col = makeElemColor(), E = G.elements;
+  kindColors = MK.kinds.map((k) => new THREE.Color(k.color));
+  const col = makeElemColor();
   const fill = (obj, elemOf, perItem) => {
     if (!obj) return;
     const attr = obj.geometry.getAttribute('color'), a = attr.array;
@@ -400,7 +634,10 @@ function applyColors() {
     for (const [name, c] of ORIENT_COLORS) key.insertAdjacentHTML('beforeend', `<span class="k"><span class="sw" style="background:#${c.getHexString()}"></span>${name}</span>`);
   } else if (colorBy === 'section') {
     key.insertAdjacentHTML('beforeend', `<span class="k">one colour per section shape (${(G.solid?.profiles || []).length}); grey: no section known</span>`);
+  } else if (colorBy === 'kind') {
+    key.insertAdjacentHTML('beforeend', '<span class="k">colours of the member types below</span>');
   }
+  rebuildCaps();
   requestRender();
 }
 
@@ -409,6 +646,7 @@ const SUPPORT_KINDS = [
   ['Fixed (all DOFs restrained)', '#ff6b6b', 'square'],
   ['Pinned (translations restrained)', '#ffb86b', 'triangle'],
   ['Partially restrained', '#c58af9', 'diamond'],
+  ['Diaphragm master restraints', '#8a96a6', 'diamond'],
 ];
 const CONS_COLORS = ['#ff4dd2', '#ffa94d', '#c3f73a', '#ffa94d', '#a78bfa', '#f0f0f0'];
 const LOAD_COLORS = ['#ffe066', '#ff6b9e', '#7cf2a0', '#ff9b5c', '#d0a8ff', '#a0e7ff'];
@@ -418,10 +656,16 @@ function dofAxis(label) {   // 'x' -> [0, false], 'rz' -> [2, true]
   return m ? ['xyz'.indexOf(m[2]), m[1] === 'r'] : null;
 }
 
-function addLayer(group, label, color, gl, obj, pick, n, note = '') {
+// opts: own (per drawn item: the node or element it belongs to, for filtering),
+// ownKind ('node' | 'elem'), pickOwn (the same per pick item), lines / solid (shown at first)
+function addLayer(group, label, color, gl, obj, pick, n, note = '', opts = {}) {
   obj.renderOrder = obj.isPoints ? 5 : 2;
   scene.add(obj);
-  layers.push({ group, label, color, glyph: gl, obj, pick, n: n ?? pick.ids.length, note, visible: true });
+  const l = { group, label, color, glyph: gl, obj, pick, n: n ?? pick.ids.length, note,
+    vis: { lines: opts.lines ?? true, solid: opts.solid ?? true }, own: opts.own || null,
+    ownKind: opts.ownKind || 'node', pickOwn: opts.pickOwn || opts.own || null, unit: obj.isPoints ? 1 : 2 };
+  layers.push(l);
+  return l;
 }
 
 function nodePos(ids) {
@@ -436,9 +680,9 @@ function arrow(lines, shafts, p, d, L, moment) {
   const tip = moment ? p.map((v, k) => v + d[k] * L) : p;
   lines.push(...tail, ...tip); shafts.push(...tail, ...tip);
   const a = Math.abs(d[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
-  const u = [d[1] * a[2] - d[2] * a[1], d[2] * a[0] - d[0] * a[2], d[0] * a[1] - d[1] * a[0]];
+  const u = cross3(d, a);
   const nu = Math.hypot(...u); for (let k = 0; k < 3; k++) u[k] /= nu;
-  const w = [d[1] * u[2] - d[2] * u[1], d[2] * u[0] - d[0] * u[2], d[0] * u[1] - d[1] * u[0]];
+  const w = cross3(d, u);
   const heads = moment ? [0, 0.28] : [0];
   for (const back of heads) {
     const t = tip.map((v, k) => v - d[k] * back * L);
@@ -448,12 +692,28 @@ function arrow(lines, shafts, p, d, L, moment) {
   }
 }
 
+function convexHull(pts) {
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (p.length < 3) return p;
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lo = [], hi = [];
+  for (const q of p) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+  for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (hi.length >= 2 && cr(hi[hi.length - 2], hi[hi.length - 1], q) <= 0) hi.pop(); hi.push(q); }
+  lo.pop(); hi.pop();
+  return lo.concat(hi);
+}
+
 function buildLayers(geo) {
   const L = radius * 0.06;                       // symbol size in model units
   const dofs = geo.dofs || ['x', 'y', 'z', 'rx', 'ry', 'rz'];
-  // supports, by kind of restraint
+  const C = geo.constraints || { types: [], type: [], master: [], offsets: [0], slaves: [] };
+  const isDia = (k) => /diaphragm/i.test(C.types[C.type[k]]);
+  const diaMaster = new Set();
+  C.master.forEach((m, k) => { if (isDia(k)) diaMaster.add(m); });
+  // supports, by kind of restraint; restraints on diaphragm masters on their own (hidden at first)
   const S = geo.supports || { node: [], fix: [] };
   const cat = S.node.map((n, i) => {
+    if (diaMaster.has(n)) return 3;
     const f = String(S.fix[i]);
     let all = true, trans = true, rot = false;
     for (let k = 0; k < f.length; k++) {
@@ -468,30 +728,51 @@ function buildLayers(geo) {
     const ids = S.node.filter((_, i) => cat[i] === c);
     if (!ids.length) return;
     const pos = nodePos(ids);
-    addLayer('Supports', label, color, gl, pointsObj(pos, color, GLYPH[gl], 13), { pts: pos, kind: 'node', ids });
+    addLayer('Supports', label, color, gl, pointsObj(pos, color, GLYPH[gl], 13), { pts: pos, kind: 'node', ids }, null,
+      c === 3 ? 'restraints on rigid-diaphragm master nodes (e.g. z, rx, ry): hidden at first' : '',
+      { own: Int32Array.from(ids), lines: c !== 3, solid: c !== 3 });
   });
   // constraints: a line from the master node to each slave node
-  const C = geo.constraints || { types: [], type: [], master: [], offsets: [0], slaves: [] };
   let nonDia = 0;
   C.types.forEach((t, ti) => {
-    const nodes = [], ids = [];
+    const nodes = [], ids = [], own = [];
     let n = 0;
     for (let k = 0; k < C.master.length; k++) {
       if (C.type[k] !== ti) continue;
       n++;
-      for (let j = C.offsets[k]; j < C.offsets[k + 1]; j++) { nodes.push(C.master[k], C.slaves[j]); ids.push(k); }
+      for (let j = C.offsets[k]; j < C.offsets[k + 1]; j++) { nodes.push(C.master[k], C.slaves[j]); ids.push(k); own.push(C.slaves[j]); }
     }
     const dia = /diaphragm/i.test(t);
     const color = dia ? '#3fe0d0' : CONS_COLORS[nonDia++ % CONS_COLORS.length];
     const pos = nodePos(nodes);
-    addLayer('Constraints', t, color, 'line', linesObj(pos, color, dia ? 0.22 : 1),
-      { segs: pos, kind: 'constraint', ids }, n);
-    if (/diaphragm/i.test(t)) layers[layers.length - 1].note = 'lines from the master node to each slave node';
+    addLayer('Constraints', t, color, 'line', linesObj(pos, color, dia ? 0.22 : 1, true),
+      { segs: pos, kind: 'constraint', ids }, n, dia ? 'lines from the master node to each slave node' : '',
+      { own: Int32Array.from(own) });
   });
-  // nodal loads: arrows of fixed length (values are in the properties)
+  // outline of each diaphragm in plan (convex hull of its nodes, at the master's height)
+  const pa = AN.planAxes(UI), out = [], oids = [], oown = [];
+  let ndia = 0;
+  C.master.forEach((m, k) => {
+    if (!isDia(k)) return;
+    ndia++;
+    const ns = [m, ...C.slaves.slice(C.offsets[k], C.offsets[k + 1])];
+    const hull = convexHull(ns.map((n) => [P[3 * n + pa[0]], P[3 * n + pa[1]]]));
+    const zc = P[3 * m + UI];
+    const at = (q) => { const v = [0, 0, 0]; v[pa[0]] = q[0]; v[pa[1]] = q[1]; v[UI] = zc; return v; };
+    for (let j = 0; j < hull.length && hull.length > 1; j++) {
+      out.push(...at(hull[j]), ...at(hull[(j + 1) % hull.length])); oids.push(k); oown.push(m);
+    }
+  });
+  if (oids.length) {
+    const pos = new Float32Array(out);
+    addLayer('Constraints', 'Diaphragm outlines', '#3fe0d0', 'line', linesObj(pos, '#3fe0d0', 0.85, true),
+      { segs: pos, kind: 'constraint', ids: oids }, ndia, 'outline of each diaphragm\'s nodes in plan, at the master node',
+      { own: Int32Array.from(oown) });
+  }
+  // nodal loads: arrows of fixed length (values are in the properties); hidden at first in the extruded view
   const Ld = geo.loads || { cats: [], cat: [], node: [], dof: [], value: [] };
   Ld.cats.forEach((cname, ci) => {
-    const lines = [], shafts = [], ids = [];
+    const lines = [], shafts = [], ids = [], own = [], pickOwn = [];
     let skipped = 0, n = 0;
     for (let k = 0; k < Ld.node.length; k++) {
       if (Ld.cat[k] !== ci) continue;
@@ -499,21 +780,23 @@ function buildLayers(geo) {
       const ax = Ld.dof[k] >= 0 ? dofAxis(dofs[Ld.dof[k]]) : null;
       if (!ax) { skipped++; continue; }
       const d = [0, 0, 0]; d[ax[0]] = Ld.value[k] < 0 ? -1 : 1;
-      const m = Ld.node[k];
+      const m = Ld.node[k], before = lines.length / 6;
       arrow(lines, shafts, [P[3 * m], P[3 * m + 1], P[3 * m + 2]], d, L, ax[1]);
-      ids.push(k);
+      for (let s = before; s < lines.length / 6; s++) own.push(m);
+      ids.push(k); pickOwn.push(m);
     }
     const color = LOAD_COLORS[ci % LOAD_COLORS.length];
-    addLayer('Loads', cname, color, 'arrow', linesObj(new Float32Array(lines), color),
+    addLayer('Loads', cname, color, 'arrow', linesObj(new Float32Array(lines), color, 1, true),
       { segs: new Float32Array(shafts), kind: 'load', ids }, n,
-      skipped ? `${skipped} with an unknown direction are not drawn` : '');
+      skipped ? `${skipped} with an unknown direction are not drawn` : '',
+      { own: Int32Array.from(own), pickOwn: Int32Array.from(pickOwn), solid: false });
   });
   // nodal masses that are not elements (OpenSees)
   const M = geo.masses || { node: [] };
   if (M.node.length) {
     const pos = nodePos(M.node);
     addLayer('Masses', 'Nodal mass', '#e8e8e8', 'disc', pointsObj(pos, '#e8e8e8', GLYPH.disc, 12),
-      { pts: pos, kind: 'node', ids: M.node });
+      { pts: pos, kind: 'node', ids: M.node }, null, '', { own: Int32Array.from(M.node) });
   }
   // element releases and rigid end offsets
   const E = geo.elements;
@@ -536,7 +819,8 @@ function buildLayers(geo) {
     const pos = new Float32Array(pts);
     addLayer('Element ends', 'Releases', '#ffffff', 'ring', pointsObj(pos, '#ffffff', GLYPH.ring, 12),
       { pts: pos, kind: 'element', ids }, R.elems.length,
-      R.labels.every((l) => !/ at [IJ]$/.test(l)) ? 'drawn at mid-length: which end is released is not decoded' : '');
+      R.labels.every((l) => !/ at [IJ]$/.test(l)) ? 'drawn at mid-length: which end is released is not decoded' : '',
+      { own: Int32Array.from(ids), ownKind: 'elem' });
   }
   const O = geo.end_offsets || { elems: [], d: [] };
   if (O.elems.length) {
@@ -550,25 +834,31 @@ function buildLayers(geo) {
       });
     });
     const pos = new Float32Array(pts);
-    addLayer('Element ends', 'Rigid end offsets', '#ff4d4d', 'line', linesObj(pos, '#ff4d4d'),
-      { segs: pos, kind: 'element', ids }, O.elems.length, geo.kind === 'spf' ? 'offset fields not verified yet' : '');
+    addLayer('Element ends', 'Rigid end offsets', '#ff4d4d', 'line', linesObj(pos, '#ff4d4d', 1, true),
+      { segs: pos, kind: 'element', ids }, O.elems.length, geo.kind === 'spf' ? 'offset fields not verified yet' : '',
+      { own: Int32Array.from(ids), ownKind: 'elem' });
   }
   if (zeroElems.length) {
     layers.push({ group: 'Element ends', label: 'Zero-length elements (links, springs)', color: '#d8dde4', glyph: 'xbox',
-      obj: objs.zeroElems, pick: null, n: zeroElems.length, note: 'drawn as ⊠ in their element type colour', visible: true });
+      obj: objs.zeroElems, pick: null, n: zeroElems.length, note: 'drawn as ⊠ in their element colour',
+      vis: { lines: true, solid: true }, key: 'zeroElems' });
   }
 }
 
+const layerOn = (l) => !!l && l.vis[viewMode];
+const layerByKey = (key) => layers.find((x) => x.key === key);
+
 function setLayerVisible(l, v) {
-  l.visible = v; l.obj.visible = v;
+  l.vis[viewMode] = v; l.obj.visible = v;
   if (l.cb) l.cb.checked = v;
   if (l.key === 'nodes') $('show-nodes').checked = v;
+  labelItems = null;
   requestRender();
 }
 
 function toggleLayer(key) {
-  const l = layers.find((x) => x.key === key);
-  if (l) setLayerVisible(l, !l.visible);
+  const l = layerByKey(key);
+  if (l) setLayerVisible(l, !l.vis[viewMode]);
 }
 
 function buildLayerLegend() {
@@ -580,7 +870,7 @@ function buildLayerLegend() {
       const h = document.createElement('div'); h.className = 'grp'; h.textContent = group; box.appendChild(h);
     }
     const lab = document.createElement('label');
-    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = l.visible;
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = l.vis[viewMode];
     l.cb = cb;
     cb.onchange = () => setLayerVisible(l, cb.checked);
     const sw = document.createElement('span'); sw.className = 'sw glyph'; sw.style.color = l.color;
@@ -591,6 +881,7 @@ function buildLayerLegend() {
     if (l.note) { const d = document.createElement('div'); d.className = 'note'; d.textContent = l.note; box.appendChild(d); }
   }
   if (!layers.length) box.textContent = '(none in this model)';
+  $('layers-mode-note').textContent = `Ticks apply to the ${viewMode === 'solid' ? 'Extruded' : 'Lines'} view; each view keeps its own.`;
 }
 
 // ------------------------------------------------------------------ extruded view
@@ -618,19 +909,23 @@ function buildSolid() {
   }
   const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), col = new Float32Array(nv * 3);
   const idx = new Uint32Array(nt * 3), triE = new Int32Array(nt), edges = new Float32Array(ned * 6);
-  const vertE = new Int32Array(nv);
+  const vertE = new Int32Array(nv), edgeE = new Int32Array(ned);
+  const nm = S.elems.length;
+  const smE = new Int32Array(nm).fill(-1), smA = new Float32Array(3 * nm), smB = new Float32Array(3 * nm);
+  const smOff = new Int32Array(nm + 1), smQ = [];
   let v = 0, t = 0, ed = 0;
-  const A = [0, 0, 0], B = [0, 0, 0], x = [0, 0, 0], w = [0, 0, 0];
+  const A = [0, 0, 0], B = [0, 0, 0], x = [0, 0, 0];
   let curE = 0;
-  const put = (p, n, c) => { vertE[v] = curE; pos.set(p, 3 * v); nor.set(n, 3 * v); col[3 * v] = c.r; col[3 * v + 1] = c.g; col[3 * v + 2] = c.b; return v++; };
+  const put = (p, n) => { vertE[v] = curE; pos.set(p, 3 * v); nor.set(n, 3 * v); return v++; };
   const tri = (a, b, c, n, e) => {   // keep the winding consistent with the normal
     const ab = [0, 1, 2].map((k) => pos[3 * b + k] - pos[3 * a + k]), ac = [0, 1, 2].map((k) => pos[3 * c + k] - pos[3 * a + k]);
-    const cr = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+    const cr = cross3(ab, ac);
     if (cr[0] * n[0] + cr[1] * n[1] + cr[2] * n[2] < 0) { const s_ = b; b = c; c = s_; }
     idx[3 * t] = a; idx[3 * t + 1] = b; idx[3 * t + 2] = c; triE[t++] = e;
   };
-  const edge = (p, q) => { edges.set(p, 6 * ed); edges.set(q, 6 * ed + 3); ed++; };
-  for (let k = 0; k < S.elems.length; k++) {
+  const edge = (p, q) => { edges.set(p, 6 * ed); edges.set(q, 6 * ed + 3); edgeE[ed++] = curE; };
+  for (let k = 0; k < nm; k++) {
+    smOff[k + 1] = smOff[k];
     const e = S.elems[k], o = outl[S.prof[k]], m = o.pts.length / 2;
     const a = E.conn[E.offsets[e]], b = E.conn[E.offsets[e] + 1];
     const ok = offIdx.get(e);
@@ -643,13 +938,15 @@ function buildSolid() {
     const len = Math.hypot(...x); if (!len) continue;
     for (let c = 0; c < 3; c++) x[c] /= len;
     const h = [S.dir[3 * k], S.dir[3 * k + 1], S.dir[3 * k + 2]];
-    w[0] = x[1] * h[2] - x[2] * h[1]; w[1] = x[2] * h[0] - x[0] * h[2]; w[2] = x[0] * h[1] - x[1] * h[0];
+    const w = cross3(x, h);
     const Q = [];
     let cu = 0, cv = 0;
     for (let j = 0; j < m; j++) { cu += o.pts[2 * j] / m; cv += o.pts[2 * j + 1] / m; }
     const cen = [0, 1, 2].map((c) => h[c] * cu + w[c] * cv);
     for (let j = 0; j < m; j++) Q.push([0, 1, 2].map((c) => h[c] * o.pts[2 * j] + w[c] * o.pts[2 * j + 1]));
-    const col0 = typeColors[E.type[e]];
+    smE[k] = e; smA.set(A, 3 * k); smB.set(B, 3 * k);
+    for (const q of Q) smQ.push(q[0], q[1], q[2]);
+    smOff[k + 1] = smQ.length / 3;
     const at = (base, q) => [base[0] + q[0], base[1] + q[1], base[2] + q[2]];
     for (let j = 0; j < m; j++) {
       const q0 = Q[j], q1 = Q[(j + 1) % m];
@@ -657,12 +954,11 @@ function buildSolid() {
       if (o.smooth) { n0 = q0.map((s_, c) => s_ - cen[c]); n1 = q1.map((s_, c) => s_ - cen[c]); }
       else {
         const mid = q0.map((s_, c) => (s_ + q1[c]) / 2 - cen[c]);
-        const d = q1.map((s_, c) => s_ - q0[c]);
-        let n = [d[1] * x[2] - d[2] * x[1], d[2] * x[0] - d[0] * x[2], d[0] * x[1] - d[1] * x[0]];
+        let n = cross3(q1.map((s_, c) => s_ - q0[c]), x);
         if (n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2] < 0) n = n.map((s_) => -s_);
         n0 = n1 = n;
       }
-      const v0 = put(at(A, q0), n0, col0), v1 = put(at(A, q1), n1, col0), v2 = put(at(B, q1), n1, col0), v3 = put(at(B, q0), n0, col0);
+      const v0 = put(at(A, q0), n0), v1 = put(at(A, q1), n1), v2 = put(at(B, q1), n1), v3 = put(at(B, q0), n0);
       const nf = n0.map((s_, c) => s_ + n1[c]);
       tri(v0, v1, v2, nf, e); tri(v0, v2, v3, nf, e);
       edge(at(A, q0), at(A, q1)); edge(at(B, q0), at(B, q1));
@@ -670,20 +966,23 @@ function buildSolid() {
     }
     for (const [base, sg] of [[A, -1], [B, 1]]) {
       const nx = x.map((s_) => s_ * sg), first = v;
-      for (let j = 0; j < m; j++) put(at(base, Q[j]), nx, col0);
+      for (let j = 0; j < m; j++) put(at(base, Q[j]), nx);
       for (let j = 1; j < m - 1; j++) tri(first, first + j, first + j + 1, nx, e);
     }
   }
   const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
-  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.setAttribute('position', new THREE.BufferAttribute(pos.subarray(0, 3 * v), 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor.subarray(0, 3 * v), 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col.subarray(0, 3 * v), 3));
+  g.setIndex(new THREE.BufferAttribute(idx.subarray(0, 3 * t), 1));
   g.computeBoundingSphere();
-  solidIndexAll = idx; solidTriAll = triE; solidTri = triE; solidVertElem = vertE;
-  objs.solid = new THREE.Mesh(g, new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide,
-    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 }));
-  objs.solidEdges = linesObj(edges, 0x0b0d10, 0.55);
+  solidIndexAll = idx.subarray(0, 3 * t); solidTriAll = triE.subarray(0, t); solidTri = solidTriAll;
+  solidVertElem = vertE.subarray(0, v); solidEdgeElem = edgeE.subarray(0, ed);
+  solidMembers = { e: smE, A: smA, B: smB, off: smOff, Q: Float32Array.from(smQ) };
+  const mat = () => new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+  objs.solid = new THREE.Mesh(g, [mat(), mat()]);   // [members, slab strips]
+  objs.solidEdges = linesObj(edges.subarray(0, 6 * ed), 0x0b0d10, 0.55);
   scene.add(objs.solid, objs.solidEdges);
   setOpacity(+$('solid-opacity').value);
   applyColors();
@@ -691,10 +990,88 @@ function buildSolid() {
 
 function setOpacity(op) {
   if (!objs.solid) return;
-  const mat = objs.solid.material;
-  mat.opacity = op; mat.transparent = op < 1; mat.depthWrite = op >= 1; mat.needsUpdate = true;
+  const [main, slab] = objs.solid.material;
+  main.opacity = op; main.transparent = op < 1; main.depthWrite = op >= 1; main.needsUpdate = true;
+  const sop = slabMode === 'see' ? Math.min(op, 0.22) : op;
+  slab.opacity = sop; slab.transparent = sop < 1; slab.depthWrite = sop >= 1; slab.needsUpdate = true;
   objs.solidEdges.material.opacity = 0.55 * op;
   requestRender();
+}
+
+function setSlabMode(m, apply = true) {
+  slabMode = m;
+  $('slab-mode').value = m;
+  setOpacity(+$('solid-opacity').value);
+  if (apply) applyVisibility();
+}
+
+// index of the extruded mesh: members first (material 0), then slab strips (material 1)
+function rebuildSolidIndex() {
+  if (!objs.solid) return;
+  const tri = solidTriAll, n = tri.length;
+  const slabDrawn = slabMode === 'solid' || slabMode === 'see';
+  let nm = 0, ns = 0;
+  for (let i = 0; i < n; i++) {
+    const e = tri[i];
+    if (!elemShown(e)) continue;
+    if (!isSlab[e]) nm++; else if (slabDrawn) ns++;
+  }
+  const ix = new Uint32Array((nm + ns) * 3), te = new Int32Array(nm + ns);
+  let jm = 0, js = nm;
+  for (let i = 0; i < n; i++) {
+    const e = tri[i];
+    if (!elemShown(e) || (isSlab[e] && !slabDrawn)) continue;
+    const j = isSlab[e] ? js++ : jm++;
+    ix[3 * j] = solidIndexAll[3 * i]; ix[3 * j + 1] = solidIndexAll[3 * i + 1]; ix[3 * j + 2] = solidIndexAll[3 * i + 2];
+    te[j] = e;
+  }
+  const g = objs.solid.geometry;
+  g.setIndex(new THREE.BufferAttribute(ix, 1));
+  g.clearGroups(); g.addGroup(0, nm * 3, 0); g.addGroup(nm * 3, ns * 3, 1);
+  solidTri = te;
+  objs.solidEdges.geometry.setIndex(indexOf(solidEdgeElem.length, (i) => elemShown(solidEdgeElem[i]), 2));
+}
+
+// cut faces where the clip planes cross extruded members
+function rebuildCaps() {
+  for (const k of ['caps', 'capEdges']) {
+    if (objs[k]) { scene.remove(objs[k]); objs[k].geometry.dispose(); objs[k].material.dispose(); objs[k] = null; }
+  }
+  capElem = null;
+  if (!(viewMode === 'solid' && objs.solid && clipOn())) return;
+  const sm = solidMembers, col = makeElemColor();
+  const pos = [], cols = [], edg = [], te = [];
+  const slabDrawn = slabMode === 'solid' || slabMode === 'see';
+  const tol = regionEps * 10;
+  const A = [0, 0, 0], B = [0, 0, 0];
+  for (let k = 0; k < sm.e.length; k++) {
+    const e = sm.e[k];
+    if (e < 0 || !elemShown(e) || (isSlab[e] && !slabDrawn)) continue;
+    for (let c = 0; c < 3; c++) { A[c] = sm.A[3 * k + c]; B[c] = sm.B[3 * k + c]; }
+    for (const h of HS) {
+      const da = h.n[0] * A[0] + h.n[1] * A[1] + h.n[2] * A[2] - h.c, db = h.n[0] * B[0] + h.n[1] * B[1] + h.n[2] * B[2] - h.c;
+      if (!((da < -tol && db > tol) || (da > tol && db < -tol))) continue;
+      const Q = [];
+      for (let j = sm.off[k]; j < sm.off[k + 1]; j++) Q.push([sm.Q[3 * j], sm.Q[3 * j + 1], sm.Q[3 * j + 2]]);
+      const poly = AN.prismCut(A, B, Q, h.n, h.c);
+      if (!poly) continue;
+      const c0 = col(e).clone().multiplyScalar(0.72);
+      for (let j = 1; j < poly.length - 1; j++) {
+        for (const p of [poly[0], poly[j], poly[j + 1]]) { pos.push(...p); cols.push(c0.r, c0.g, c0.b); }
+        te.push(e);
+      }
+      for (let j = 0; j < poly.length; j++) edg.push(...poly[j], ...poly[(j + 1) % poly.length]);
+    }
+  }
+  if (!pos.length) return;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(cols), 3));
+  objs.caps = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide,
+    polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+  objs.capEdges = linesObj(new Float32Array(edg), 0x0b0d10, 0.8);
+  capElem = Int32Array.from(te);
+  scene.add(objs.caps, objs.capEdges);
 }
 
 function setMode(mode, user = true) {
@@ -705,56 +1082,117 @@ function setMode(mode, user = true) {
   if (mode === 'solid' && !objs.solid) {
     const t0 = performance.now();
     buildSolid();
-    if (user && objs.solid) $('status').textContent = `${G.solid.elems.length.toLocaleString()} members extruded in ${(performance.now() - t0).toFixed(0)} ms`;
+    if (user && objs.solid) status(`${G.solid.elems.length.toLocaleString()} members extruded in ${(performance.now() - t0).toFixed(0)} ms`);
   }
   if (objs.solid) objs.solid.visible = objs.solidEdges.visible = mode === 'solid';
-  if (user && mode === 'solid' && !objs.solid) {
-    $('status').textContent = 'No extruded shapes in this model: ' + (G.solid?.note || 'no section dimensions known');
-  }
+  if (user && mode === 'solid' && !objs.solid) status('No extruded shapes in this model: ' + (G.solid?.note || 'no section dimensions known'));
+  for (const l of layers) { l.obj.visible = l.vis[mode]; if (l.cb) l.cb.checked = l.vis[mode]; }
+  const nl = layerByKey('nodes');
+  if (nl) $('show-nodes').checked = nl.vis[mode];
+  $('layers-mode-note').textContent = `Ticks apply to the ${mode === 'solid' ? 'Extruded' : 'Lines'} view; each view keeps its own.`;
+  LIFT.value = mode === 'solid' && objs.solid ? solidLift : 0;
   applyVisibility();
 }
 
 // ------------------------------------------------------------------ camera views
-function setUp(axis, keepView = true) {
-  camera.up.set(0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0);
+function setUpVectors() {
+  for (const c of [perspCam, orthoCam]) c.up.set(0, UI === 1 ? 1 : 0, UI === 2 ? 1 : 0);
   makeControls();
-  if (keepView) setView('iso');
+}
+
+function setUp(axis) {
+  UI = AN.upIndex(axis);
+  setUpVectors();
+  // types, levels and layers depend on the vertical axis
+  if (G) { const g = G; buildScene(g, axis); buildInfo(g); }
+}
+
+function updateOrtho(w, h) {
+  const asp = w / Math.max(1, h), H0 = radius;
+  orthoCam.left = -H0 * asp; orthoCam.right = H0 * asp; orthoCam.top = H0; orthoCam.bottom = -H0;
+  orthoCam.updateProjectionMatrix();
+}
+
+function setProjection(p) {
+  if (p === proj || !controls) return;
+  const t = controls.target.clone(), dir = camera.position.clone().sub(t);
+  const d = dir.length() || radius * 3; dir.normalize();
+  if (p === 'ortho') {
+    orthoCam.zoom = radius / (d * TAN_HALF);
+    orthoCam.position.copy(t).addScaledVector(dir, radius * 4);
+    camera = orthoCam;
+  } else {
+    perspCam.position.copy(t).addScaledVector(dir, (radius / orthoCam.zoom) / TAN_HALF);
+    camera = perspCam;
+  }
+  proj = p;
+  camera.lookAt(t);
+  camera.updateProjectionMatrix();
+  makeControls();
+  controls.target.copy(t);
+  controls.update();
+  for (const b of document.querySelectorAll('#proj-btns button')) b.classList.toggle('on', b.dataset.proj === p);
+  requestRender();
+}
+
+function viewDir(v) {
+  const yUp = UI === 1;
+  switch (v) {
+    case 'top': return (yUp ? new V3(0, 1, 1e-4) : new V3(0, -1e-4, 1)).normalize();
+    case 'front': return yUp ? new V3(0, 0, 1) : new V3(0, -1, 0);
+    case 'side': return new V3(1, 0, 0);
+    default: return (yUp ? new V3(1, 0.8, 1.2) : new V3(1, -1.2, 0.8)).normalize();
+  }
 }
 
 function setView(v) {
   if (!controls) return;
-  const up = camera.up.clone();
-  const yUp = up.y === 1;   // Y-up: horizontal plane is XZ
-  let dir;
-  switch (v) {
-    case 'top': dir = up.clone(); break;
-    case 'front': dir = yUp ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, -1, 0); break;
-    case 'side': dir = new THREE.Vector3(1, 0, 0); break;
-    case 'fit': dir = camera.position.clone().sub(controls.target).normalize(); break;
-    default: dir = yUp ? new THREE.Vector3(1, 0.8, 1.2) : new THREE.Vector3(1, -1.2, 0.8); break;
+  if (v === 'top' || v === 'front' || v === 'side') setProjection('ortho');
+  fitVisible(v === 'fit' ? null : viewDir(v));
+}
+
+// bounding box of the shown members inside the range (centred coordinates)
+function visibleBox() {
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  if (G) {
+    const E = G.elements, clip = clipOn();
+    const addNode = (n) => {
+      if (clip && !inRegionNode(n)) return;
+      for (let k = 0; k < 3; k++) { const v = P[3 * n + k]; if (v < mn[k]) mn[k] = v; if (v > mx[k]) mx[k] = v; }
+    };
+    for (let e = 0; e < NE; e++) if (elemShown(e)) for (let j = E.offsets[e]; j < E.offsets[e + 1]; j++) addNode(E.conn[j]);
+    if (mn[0] > mx[0]) for (let n = 0; n < NN; n++) if (nodeVis[n]) addNode(n);
   }
-  dir.normalize();
-  if (v === 'top') {   // avoid a degenerate up vector when looking straight down
-    dir.add(yUp ? new THREE.Vector3(0, 0, 1e-4) : new THREE.Vector3(0, -1e-4, 0)).normalize();
+  if (mn[0] > mx[0]) return [[-radius, -radius, -radius], [radius, radius, radius]];
+  return [mn, mx];
+}
+
+function fitBox(bb, dir) {
+  const c = new V3((bb[0][0] + bb[1][0]) / 2, (bb[0][1] + bb[1][1]) / 2, (bb[0][2] + bb[1][2]) / 2);
+  const r = Math.max(radius * 0.01, 0.5 * Math.hypot(bb[1][0] - bb[0][0], bb[1][1] - bb[0][1], bb[1][2] - bb[0][2]));
+  dir = (dir ? dir.clone() : camera.position.clone().sub(controls.target)).normalize();
+  controls.target.copy(c);
+  if (proj === 'ortho') {
+    const asp = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    camera.position.copy(c).addScaledVector(dir, radius * 4);
+    camera.zoom = radius * Math.min(1, asp) / (r * 1.05);
+  } else {
+    const asp = canvas.clientWidth / Math.max(1, canvas.clientHeight);
+    camera.position.copy(c).addScaledVector(dir, r / Math.sin(Math.atan(TAN_HALF * Math.min(1, asp))) * 1.05);
   }
-  const dist = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov / 2)) * 1.05;
-  controls.target.set(0, 0, 0);
-  camera.position.copy(dir.multiplyScalar(dist));
-  camera.lookAt(controls.target);
+  camera.lookAt(c);
+  camera.updateProjectionMatrix();
   controls.update();
   requestRender();
 }
+const fitVisible = (dir) => fitBox(visibleBox(), dir);
 
 function focusOn(points, size) {
-  const c = new THREE.Vector3();
-  for (const p of points) c.add(p);
-  c.divideScalar(points.length);
-  const dir = camera.position.clone().sub(controls.target).normalize();
-  const dist = Math.max(size * 3, radius * 0.08) / Math.sin(THREE.MathUtils.degToRad(camera.fov / 2));
-  controls.target.copy(c);
-  camera.position.copy(c).add(dir.multiplyScalar(dist));
-  controls.update();
-  requestRender();
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const p of points) p.toArray().forEach((v, k) => { mn[k] = Math.min(mn[k], v); mx[k] = Math.max(mx[k], v); });
+  const s = Math.max(size * 3, radius * 0.08) / 2;
+  const c = [0, 1, 2].map((k) => (mn[k] + mx[k]) / 2);
+  fitBox([c.map((v) => v - s), c.map((v) => v + s)], null);
 }
 
 // ------------------------------------------------------------------ rendering
@@ -767,40 +1205,115 @@ function render() {
   const w = canvas.clientWidth, h = canvas.clientHeight;
   if (canvas.width !== Math.floor(w * renderer.getPixelRatio()) || canvas.height !== Math.floor(h * renderer.getPixelRatio())) {
     renderer.setSize(w, h, false);
-    camera.aspect = w / Math.max(1, h); camera.updateProjectionMatrix();
   }
+  perspCam.aspect = w / Math.max(1, h); perspCam.updateProjectionMatrix();
+  updateOrtho(w, h);
   renderer.setViewport(0, 0, w, h); renderer.setScissorTest(false);
   renderer.clear();
   headLight.position.copy(camera.position);
   if (controls) headLight.target.position.copy(controls.target);
+  renderer.clippingPlanes = clipPlanes;
   renderer.render(scene, camera);
+  renderer.clippingPlanes = [];
   // triad
   const s = 90;
-  triCam.position.copy(camera.position).sub(controls ? controls.target : new THREE.Vector3()).normalize().multiplyScalar(4);
+  triCam.position.copy(camera.position).sub(controls ? controls.target : new V3()).normalize().multiplyScalar(4);
   triCam.up.copy(camera.up); triCam.lookAt(0, 0, 0);
   renderer.setScissorTest(true); renderer.setScissor(0, 22, s, s); renderer.setViewport(0, 22, s, s);
   renderer.clearDepth(); renderer.render(triScene, triCam);
   renderer.setScissorTest(false);
+  drawLabels(w, h);
+  updateScaleBar(h);
 }
 new ResizeObserver(requestRender).observe(canvas);
 
+function niceNum(x) {
+  const p = 10 ** Math.floor(Math.log10(x)), m = x / p;
+  return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
+}
+
+function updateScaleBar(h) {
+  const el = $('scalebar');
+  if (!G || proj !== 'ortho') { el.hidden = true; return; }
+  const wpp = (orthoCam.top - orthoCam.bottom) / orthoCam.zoom / Math.max(1, h);
+  const L = niceNum(wpp * 120);
+  el.hidden = false;
+  el.querySelector('.bar').style.width = (L / wpp).toFixed(1) + 'px';
+  el.querySelector('span').textContent = fmtNum(+L.toPrecision(6)) + (lengthUnit ? ' ' + lengthUnit : '');
+}
+
+// ------------------------------------------------------------------ labels
+const LABEL_MAX = 2000;
+function buildLabelItems() {
+  const E = G.elements, clip = clipOn();
+  const pos = [], text = [];
+  let count = 0;
+  if (labelMode === 'node') {
+    if (!layerOn(layerByKey('nodes'))) return { pos, text, note: 'node labels follow the Nodes layer, which is off' };
+    for (let n = 0; n < NN; n++) {
+      if (!nodeVis[n] || (clip && !inRegionNode(n))) continue;
+      if (++count > LABEL_MAX) continue;
+      pos.push(P[3 * n], P[3 * n + 1], P[3 * n + 2]); text.push(String(G.nodes.names[n]));
+    }
+  } else {
+    const secNames = G.defs?.section?.names || [], es = G.elem_section || [];
+    for (let e = 0; e < NE; e++) {
+      if (!elemShown(e)) continue;
+      const x = elemCent[3 * e], y = elemCent[3 * e + 1], z = elemCent[3 * e + 2];
+      if (clip && !inRegion(x, y, z)) continue;
+      if (++count > LABEL_MAX) continue;
+      pos.push(x, y, z);
+      text.push(labelMode === 'kind' ? MK.kinds[MK.kind[e]].name
+        : labelMode === 'section' ? (es[e] >= 0 ? String(secNames[es[e]] ?? '') : '–') : String(E.names[e]));
+    }
+  }
+  if (count > LABEL_MAX) {
+    return { pos: [], text: [], note: `${count.toLocaleString()} items shown: labels appear when fewer than ${LABEL_MAX.toLocaleString()} are (isolate, filter or clip a range).` };
+  }
+  return { pos, text, note: `${count.toLocaleString()} labels` };
+}
+
+function drawLabels(w, h) {
+  const lc = $('label-canvas'), dpr = renderer.getPixelRatio();
+  if (lc.width !== Math.floor(w * dpr) || lc.height !== Math.floor(h * dpr)) { lc.width = Math.floor(w * dpr); lc.height = Math.floor(h * dpr); }
+  const g = lc.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, lc.width, lc.height);
+  if (!G || labelMode === 'off') { $('label-note').textContent = ''; return; }
+  if (!labelItems) { labelItems = buildLabelItems(); $('label-note').textContent = labelItems.note; }
+  const { pos, text } = labelItems;
+  if (!text.length) return;
+  g.scale(dpr, dpr);
+  g.font = '11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineWidth = 3; g.strokeStyle = 'rgba(10,12,14,0.85)'; g.fillStyle = '#e8edf3';
+  const pr = projector(), A = [0, 0, 0, 0];
+  // skip labels that would overlap one already drawn (occupancy grid of 8 px cells)
+  const C = 8, gw = Math.ceil(w / C) + 1, used = new Uint8Array(gw * (Math.ceil(h / C) + 1));
+  if (!labelItems.widths) labelItems.widths = text.map((t) => g.measureText(t).width + 4);
+  let skipped = 0;
+  for (let i = 0; i < text.length; i++) {
+    pr(pos[3 * i], pos[3 * i + 1], pos[3 * i + 2], A);
+    if (!A[3] || A[0] < 0 || A[0] > w || A[1] < 0 || A[1] > h || A[2] > 1) continue;
+    const hw = labelItems.widths[i] / 2;
+    const c0 = Math.max(0, Math.floor((A[0] - hw) / C)), c1 = Math.min(gw - 1, Math.floor((A[0] + hw) / C));
+    const r0 = Math.max(0, Math.floor((A[1] - 6) / C)), r1 = Math.floor((A[1] + 6) / C);
+    let free = true;
+    for (let r = r0; r <= r1 && free; r++) for (let c = c0; c <= c1; c++) if (used[r * gw + c]) { free = false; break; }
+    if (!free) { skipped++; continue; }
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) used[r * gw + c] = 1;
+    g.strokeText(text[i], A[0], A[1]); g.fillText(text[i], A[0], A[1]);
+  }
+  $('label-note').textContent = labelItems.note + (skipped ? `; ${skipped.toLocaleString()} overlapping not drawn (zoom in)` : '');
+}
+
 // ------------------------------------------------------------------ picking (screen space)
-let screen = null;   // projected node positions [x, y, depth, visible]
+let screen = null;   // projected node positions [x, y, depth, in front of the camera]
 function projectNodes() {
-  const n = P.length / 3;
-  if (!screen || screen.length !== n * 4) screen = new Float32Array(n * 4);
-  const m = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements;
-  const w = canvas.clientWidth, h = canvas.clientHeight;
-  for (let i = 0; i < n; i++) {
-    const x = P[3 * i], y = P[3 * i + 1], z = P[3 * i + 2];
-    const cw = m[3] * x + m[7] * y + m[11] * z + m[15];
-    const cx = m[0] * x + m[4] * y + m[8] * z + m[12];
-    const cy = m[1] * x + m[5] * y + m[9] * z + m[13];
-    const cz = m[2] * x + m[6] * y + m[10] * z + m[14];
-    screen[4 * i] = (cx / cw * 0.5 + 0.5) * w;
-    screen[4 * i + 1] = (-cy / cw * 0.5 + 0.5) * h;
-    screen[4 * i + 2] = cz / cw;
-    screen[4 * i + 3] = cw > 0 ? 1 : 0;
+  if (!screen || screen.length !== NN * 4) screen = new Float32Array(NN * 4);
+  const pr = projector(), A = [0, 0, 0, 0];
+  for (let i = 0; i < NN; i++) {
+    pr(P[3 * i], P[3 * i + 1], P[3 * i + 2], A);
+    screen[4 * i] = A[0]; screen[4 * i + 1] = A[1]; screen[4 * i + 2] = A[2]; screen[4 * i + 3] = A[3];
   }
 }
 
@@ -812,6 +1325,7 @@ function segDist(px, py, ax, ay, bx, by) {
 }
 
 function projector() {
+  camera.updateMatrixWorld();
   const m = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements;
   const w = canvas.clientWidth, h = canvas.clientHeight;
   return (x, y, z, out) => {
@@ -824,47 +1338,50 @@ function projector() {
   };
 }
 const raycaster = new THREE.Raycaster();
+const lerpP = (a, b, t) => [0, 1, 2].map((k) => P[3 * a + k] * (1 - t) + P[3 * b + k] * t);
 
 function pickAll(px, py) {
   if (!G) return [];
   projectNodes();
-  const E = G.elements, S = screen;
+  const E = G.elements, S = screen, clip = clipOn();
   const NODE_R = 7, LINE_R = 5;
   const best = new Map();
-  const add = (kind, i, d, z, pri) => {
-    const key = kind + ':' + i, o = best.get(key);
-    if (!o || o.d > d) best.set(key, { kind, i, d, z, pri });
+  const add = (kind, i, d, z, pri, w = null) => {   // w: position of a symbol (pri 1)
+    const key = elemKey(kind, i), o = best.get(key);
+    if (!o || o.d > d) best.set(key, { kind, i, d, z, pri, w });
   };
-  if (objs.nodes.visible) {
-    for (let i = 0, n = P.length / 3; i < n; i++) {
-      if (!S[4 * i + 3]) continue;
+  if (layerOn(layerByKey('nodes'))) {
+    for (let i = 0; i < NN; i++) {
+      if (!S[4 * i + 3] || !nodeVis[i]) continue;
       const d = Math.hypot(S[4 * i] - px, S[4 * i + 1] - py);
-      if (d < NODE_R) add('node', i, d, S[4 * i + 2], 0);
+      if (d < NODE_R && (!clip || inRegionNode(i))) add('node', i, d, S[4 * i + 2], 0);
     }
   }
-  const symElems = (objs.pointElems?.visible ? pointElems : []).concat(objs.zeroElems?.visible ? zeroElems : []);
-  for (const e of symElems) {
-    if (!typeVisible[E.type[e]]) continue;
+  const sym = (layerOn(layerByKey('pointElems')) ? pointElems : []).concat(layerOn(layerByKey('zeroElems')) ? zeroElems : []);
+  for (const e of sym) {
+    if (!elemShown(e)) continue;
     const n = E.conn[E.offsets[e]];
-    if (!S[4 * n + 3]) continue;
+    if (!S[4 * n + 3] || (clip && !inRegionNode(n))) continue;
     const d = Math.hypot(S[4 * n] - px, S[4 * n + 1] - py);
-    if (d < NODE_R + 2) add('element', e, d, S[4 * n + 2], 1);
+    if (d < NODE_R + 2) add('element', e, d, S[4 * n + 2], 1, [P[3 * n], P[3 * n + 1], P[3 * n + 2]]);
   }
-  const solidOn = viewMode === 'solid' && objs.solid?.visible;
+  const solidOn = viewMode === 'solid' && !!objs.solid;
   for (let s = 0; s < segElem.length; s++) {
     const e = segElem[s];
-    if (!typeVisible[E.type[e]] || (solidOn && hasSolid[e])) continue;
+    if (!elemShown(e) || (solidOn && hasSolid[e] && !(isSlab[e] && slabMode === 'outline'))) continue;
     const a = segNodes[2 * s], b = segNodes[2 * s + 1];
     if (!S[4 * a + 3] || !S[4 * b + 3]) continue;
     const ax = S[4 * a], ay = S[4 * a + 1], bx = S[4 * b], by = S[4 * b + 1];
     if (px < Math.min(ax, bx) - LINE_R || px > Math.max(ax, bx) + LINE_R ||
         py < Math.min(ay, by) - LINE_R || py > Math.max(ay, by) + LINE_R) continue;
     const [d, t] = segDist(px, py, ax, ay, bx, by);
-    if (d < LINE_R) add('element', e, d, S[4 * a + 2] * (1 - t) + S[4 * b + 2] * t, 2);
+    if (d >= LINE_R || (clip && !inRegion(...lerpP(a, b, t)))) continue;
+    add('element', e, d, S[4 * a + 2] * (1 - t) + S[4 * b + 2] * t, 2);
   }
   for (let t = 0; t < triElem.length; t++) {
     const e = triElem[t];
-    if (best.has('element:' + e) || !typeVisible[E.type[e]]) continue;
+    if (best.has('element:' + e) || !elemShown(e)) continue;
+    if (clip && !inRegion(elemCent[3 * e], elemCent[3 * e + 1], elemCent[3 * e + 2])) continue;
     const [a, b, c] = [triNodes[3 * t], triNodes[3 * t + 1], triNodes[3 * t + 2]];
     if (!S[4 * a + 3] || !S[4 * b + 3] || !S[4 * c + 3]) continue;
     if (inTri(px, py, S[4 * a], S[4 * a + 1], S[4 * b], S[4 * b + 1], S[4 * c], S[4 * c + 1])) {
@@ -874,36 +1391,52 @@ function pickAll(px, py) {
   // supports, constraints, loads, releases, offsets
   const pr = projector(), A = [0, 0, 0, 0], B = [0, 0, 0, 0];
   for (const l of layers) {
-    if (!l.visible || !l.pick) continue;
-    const pk = l.pick;
+    if (!layerOn(l) || !l.pick) continue;
+    const pk = l.pick, own = visFilterOn ? l.pickOwn : null;
     if (pk.pts) {
       for (let j = 0; j < pk.ids.length; j++) {
-        pr(pk.pts[3 * j], pk.pts[3 * j + 1], pk.pts[3 * j + 2], A);
+        if (own && !ownerShown(l, own[j])) continue;
+        const x = pk.pts[3 * j], y = pk.pts[3 * j + 1], z = pk.pts[3 * j + 2];
+        if (clip && !inRegion(x, y, z)) continue;
+        pr(x, y, z, A);
         if (!A[3]) continue;
         const d = Math.hypot(A[0] - px, A[1] - py);
-        if (d < NODE_R + 2) add(pk.kind, pk.ids[j], d, A[2], 1);
+        if (d < NODE_R + 2) add(pk.kind, pk.ids[j], d, A[2], 1, [x, y, z]);
       }
     } else {
       const g = pk.segs;
       for (let j = 0; j < pk.ids.length; j++) {
+        if (own && !ownerShown(l, own[j])) continue;
         pr(g[6 * j], g[6 * j + 1], g[6 * j + 2], A); pr(g[6 * j + 3], g[6 * j + 4], g[6 * j + 5], B);
         if (!A[3] || !B[3]) continue;
         if (px < Math.min(A[0], B[0]) - LINE_R || px > Math.max(A[0], B[0]) + LINE_R ||
             py < Math.min(A[1], B[1]) - LINE_R || py > Math.max(A[1], B[1]) + LINE_R) continue;
         const [d, t] = segDist(px, py, A[0], A[1], B[0], B[1]);
-        if (d < LINE_R) add(pk.kind, pk.ids[j], d, A[2] * (1 - t) + B[2] * t, 2);
+        if (d >= LINE_R) continue;
+        if (clip && !inRegion(...[0, 1, 2].map((k) => g[6 * j + k] * (1 - t) + g[6 * j + 3 + k] * t))) continue;
+        add(pk.kind, pk.ids[j], d, A[2] * (1 - t) + B[2] * t, 2);
       }
     }
   }
-  // extruded members: ray cast against the mesh
-  if (solidOn) {
+  // extruded members (and their cut faces): ray cast against the meshes
+  if (solidOn && objs.solid.visible) {
     raycaster.setFromCamera(new THREE.Vector2(px / canvas.clientWidth * 2 - 1, 1 - py / canvas.clientHeight * 2), camera);
-    const hit = raycaster.intersectObject(objs.solid, false)[0];
-    if (hit && solidTri) {
-      // what lies behind the surface under the cursor is hidden: drop it (symbols drawn on top stay)
-      const zHit = hit.point.clone().project(camera).z;
-      for (const [key, o] of best) if (o.pri !== 1 && o.z > zHit + 1e-5) best.delete(key);
-      add('element', solidTri[hit.faceIndex], LINE_R - 1, zHit, 2);
+    const hits = raycaster.intersectObject(objs.solid, false);
+    if (objs.caps) hits.push(...raycaster.intersectObject(objs.caps, false));
+    hits.sort((p, q) => p.distance - q.distance);
+    const hit = hits.find((x) => !clip || inRegion(x.point.x, x.point.y, x.point.z, regionEps * 1e4));
+    if (hit) {
+      // what lies behind the surface under the cursor is hidden: drop it (symbols are lifted
+      // towards the camera by LIFT, or drawn on top with "show through")
+      const zHit = hit.point.clone().project(camera).z, ray = raycaster.ray;
+      for (const [key, o] of best) {
+        if (o.pri === 1) {
+          if (showThrough) continue;
+          const dist = (o.w[0] - ray.origin.x) * ray.direction.x + (o.w[1] - ray.origin.y) * ray.direction.y + (o.w[2] - ray.origin.z) * ray.direction.z;
+          if (dist > hit.distance + LIFT.value + regionEps) best.delete(key);
+        } else if (o.z > zHit + 1e-5) best.delete(key);
+      }
+      add('element', hit.object === objs.caps ? capElem[hit.faceIndex] : solidTri[hit.faceIndex], LINE_R - 1, zHit, 2);
     }
   }
   const out = [...best.values()];
@@ -918,26 +1451,110 @@ function inTri(px, py, ax, ay, bx, by, cx, cy) {
   return !(((d1 < 0) || (d2 < 0) || (d3 < 0)) && ((d1 > 0) || (d2 > 0) || (d3 > 0)));
 }
 
+// ------------------------------------------------------------------ mouse: click, Ctrl+click, Shift+drag box
 let down = null;
 canvas.addEventListener('pointerdown', (ev) => { down = [ev.offsetX, ev.offsetY, ev.button]; });
 canvas.addEventListener('pointerup', (ev) => {
-  if (!down || down[2] !== 0 || Math.hypot(ev.offsetX - down[0], ev.offsetY - down[1]) > 4) { down = null; return; }
-  down = null;
+  const d = down; down = null;
+  if (!d || d[2] !== 0 || Math.hypot(ev.offsetX - d[0], ev.offsetY - d[1]) > 4) return;
+  if (drawing) { addDrawPoint(ev.offsetX, ev.offsetY); return; }
   const hits = pickAll(ev.offsetX, ev.offsetY);
   if (!hits.length) { lastPick = null; return; }
+  if (ev.ctrlKey || ev.metaKey) {
+    lastPick = null;
+    setSelection([{ kind: hits[0].kind, i: hits[0].i }], 'toggle');
+    return;
+  }
   let k = 0;
   if (lastPick && Math.hypot(lastPick.x - ev.offsetX, lastPick.y - ev.offsetY) < 4) k = (lastPick.k + 1) % hits.length;
   lastPick = { x: ev.offsetX, y: ev.offsetY, k };
   select(hits[k].kind, hits[k].i, false);
 });
 
+// Shift+drag: box selection, taken before the orbit controls see the event.
+// Left to right: elements fully inside; right to left: also elements crossing the box.
+let boxDrag = null;
+$('viewport').addEventListener('pointerdown', (ev) => {
+  if (!G || ev.button !== 0 || !ev.shiftKey || drawing || ev.target !== canvas) return;
+  ev.stopPropagation(); ev.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  boxDrag = { x0: x, y0: y, x1: x, y1: y, mode: ev.altKey ? 'remove' : (ev.ctrlKey || ev.metaKey) ? 'add' : 'replace' };
+  $('hover').hidden = true;
+}, true);
+window.addEventListener('pointermove', (ev) => {
+  if (!boxDrag) return;
+  const r = canvas.getBoundingClientRect();
+  boxDrag.x1 = ev.clientX - r.left; boxDrag.y1 = ev.clientY - r.top;
+  const b = $('selbox'), crossing = boxDrag.x1 < boxDrag.x0;
+  b.hidden = false;
+  b.className = 'selbox ' + (crossing ? 'crossing' : 'window');
+  Object.assign(b.style, { left: Math.min(boxDrag.x0, boxDrag.x1) + 'px', top: Math.min(boxDrag.y0, boxDrag.y1) + 'px',
+    width: Math.abs(boxDrag.x1 - boxDrag.x0) + 'px', height: Math.abs(boxDrag.y1 - boxDrag.y0) + 'px' });
+});
+window.addEventListener('pointerup', () => {
+  if (!boxDrag) return;
+  const b = boxDrag; boxDrag = null;
+  $('selbox').hidden = true;
+  if (Math.abs(b.x1 - b.x0) < 3 && Math.abs(b.y1 - b.y0) < 3) return;
+  const crossing = b.x1 < b.x0;
+  const found = boxElements(Math.min(b.x0, b.x1), Math.min(b.y0, b.y1), Math.max(b.x0, b.x1), Math.max(b.y0, b.y1), crossing);
+  setSelection(found.map((e) => ({ kind: 'element', i: e })), b.mode);
+  status(`${crossing ? 'Crossing' : 'Window'} box: ${found.length.toLocaleString()} element(s) ` +
+    (b.mode === 'add' ? 'added' : b.mode === 'remove' ? 'removed' : 'selected'));
+});
+
+// does segment A-B (screen) touch the rectangle?
+function segTouchesRect(A, B, x0, y0, x1, y1) {
+  let t0 = 0, t1 = 1;
+  const dx = B[0] - A[0], dy = B[1] - A[1];
+  for (const [p, q] of [[-dx, A[0] - x0], [dx, x1 - A[0]], [-dy, A[1] - y0], [dy, y1 - A[1]]]) {
+    if (p === 0) { if (q < 0) return false; continue; }
+    const r = q / p;
+    if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; }
+  }
+  return true;
+}
+
+function boxElements(x0, y0, x1, y1, crossing) {
+  projectNodes();
+  const E = G.elements, S = screen, clip = clipOn(), pr = projector(), out = [];
+  const A = [0, 0, 0, 0], B = [0, 0, 0, 0];
+  const inside = (p) => p[3] && p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1;
+  const nodeScr = (n, o) => { o[0] = S[4 * n]; o[1] = S[4 * n + 1]; o[2] = S[4 * n + 2]; o[3] = S[4 * n + 3]; return o; };
+  for (let e = 0; e < NE; e++) {
+    if (!elemShown(e)) continue;
+    const o = E.offsets[e], k = E.offsets[e + 1] - o;
+    if (k === 1 || zeroE[e]) {
+      const n = E.conn[o];
+      if ((!clip || inRegionNode(n)) && inside(nodeScr(n, A))) out.push(e);
+    } else if (k === 2) {
+      const a = E.conn[o], b = E.conn[o + 1];
+      let t0 = 0, t1 = 1;
+      if (clip) { [t0, t1] = clipSegT(a, b); if (t0 > t1) continue; }
+      if (t0 > 0 || t1 < 1) { pr(...lerpP(a, b, t0), A); pr(...lerpP(a, b, t1), B); } else { nodeScr(a, A); nodeScr(b, B); }
+      if (!A[3] || !B[3]) continue;
+      if (crossing ? segTouchesRect(A, B, x0, y0, x1, y1) : inside(A) && inside(B)) out.push(e);
+    } else {
+      const ns = Array.from(E.conn.subarray(o, o + k)).filter((n) => !clip || inRegionNode(n));
+      if (!ns.length) continue;
+      const pts = ns.map((n) => nodeScr(n, [0, 0, 0, 0]));
+      if (pts.some((p) => !p[3])) continue;
+      const hit = crossing ? pts.some((p, j) => segTouchesRect(p, pts[(j + 1) % pts.length], x0, y0, x1, y1)) : pts.every(inside);
+      if (hit) out.push(e);
+    }
+  }
+  return out;
+}
+
 let hoverPending = null;
 canvas.addEventListener('pointermove', (ev) => {
-  if (ev.buttons) { $('hover').hidden = true; return; }
+  if (ev.buttons || boxDrag) { $('hover').hidden = true; return; }
   hoverPending = [ev.offsetX, ev.offsetY];
   requestAnimationFrame(() => {
     if (!hoverPending || !G) return;
     const [x, y] = hoverPending; hoverPending = null;
+    if (drawing) { drawRubber(x, y); return; }
     const h = pickAll(x, y)[0];
     const el = $('hover');
     if (!h) { el.hidden = true; return; }
@@ -946,6 +1563,15 @@ canvas.addEventListener('pointermove', (ev) => {
   });
 });
 canvas.addEventListener('pointerleave', () => { $('hover').hidden = true; });
+
+// ------------------------------------------------------------------ labels of items
+const DEF_KINDS = ['section', 'class', 'material'];
+const SINGULAR = { Sections: 'Section', 'Element classes': 'Element class', Materials: 'Material',
+  'Transformations (geomTransf)': 'Transformation' };
+function defTitle(kind) {
+  const t = G.defs?.[kind]?.title || kind;
+  return SINGULAR[t] || t;
+}
 
 function label(kind, i) {
   if (kind === 'node') return `Node ${G.nodes.names[i]}`;
@@ -957,12 +1583,13 @@ function label(kind, i) {
     const Ld = G.loads;
     return `Load at ${G.nodes.names[Ld.node[i]]}: ${(G.dofs || [])[Ld.dof[i]] ?? '?'} = ${fmtValue(Ld.value[i])} (${Ld.cats[Ld.cat[i]]})`;
   }
+  if (DEF_KINDS.includes(kind)) return `${defTitle(kind)} ${G.defs[kind].names[i]}`;
   const E = G.elements;
-  return `Element ${E.names[i]} (${E.types[E.type[i]]})`;
+  return `Element ${E.names[i]} (${E.types[E.type[i]]}, ${MK.kinds[MK.kind[i]].name})`;
 }
 
 // ------------------------------------------------------------------ selection
-function nodeVec(n) { return new THREE.Vector3(P[3 * n], P[3 * n + 1], P[3 * n + 2]); }
+function nodeVec(n) { return new V3(P[3 * n], P[3 * n + 1], P[3 * n + 2]); }
 
 function elemNodes(e) {
   const E = G.elements;
@@ -980,66 +1607,154 @@ function itemNodes(kind, i) {
   return [];
 }
 
-function showHighlight() {
-  for (const k of ['selLine', 'selPts']) {
-    if (objs[k]) { scene.remove(objs[k]); objs[k].geometry.dispose(); objs[k].material.dispose(); objs[k] = null; }
+// mode: 'replace' | 'add' | 'remove' | 'toggle'
+function setSelection(items, mode = 'replace') {
+  if (!G) return;
+  if (mode === 'replace') { selItems = []; selKeys = new Set(); selElem.fill(0); }
+  let removed = false;
+  for (const it of items) {
+    const k = elemKey(it.kind, it.i), has = selKeys.has(k);
+    const add = mode === 'replace' || mode === 'add' || (mode === 'toggle' && !has);
+    if (add && !has) { selKeys.add(k); selItems.push({ kind: it.kind, i: it.i }); if (it.kind === 'element') selElem[it.i] = 1; }
+    else if (!add && has) { selKeys.delete(k); removed = true; if (it.kind === 'element') selElem[it.i] = 0; }
   }
-  if (!sel) { requestRender(); return; }
-  const nodes = itemNodes(sel.kind, sel.i);
-  if ((sel.kind === 'element' || sel.kind === 'constraint') && nodes.length >= 2) {
-    const pts = [];
-    const k = nodes.length;
-    if (sel.kind === 'constraint') for (let j = 1; j < k; j++) pts.push(nodeVec(nodes[0]), nodeVec(nodes[j]));
-    else for (let j = 0; j < (k === 2 ? 1 : k); j++) pts.push(nodeVec(nodes[j]), nodeVec(nodes[(j + 1) % k]));
-    const g = new THREE.BufferGeometry().setFromPoints(pts);
-    objs.selLine = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xf5c542, depthTest: false }));
-    objs.selLine.renderOrder = 10;
-    scene.add(objs.selLine);
-  }
-  const g = new THREE.BufferGeometry().setFromPoints(nodes.map(nodeVec));
-  objs.selPts = new THREE.Points(g, new THREE.PointsMaterial({
-    color: 0xf5c542, size: nodes.length === 1 ? 12 : 8, sizeAttenuation: false,
-    map: DOT, alphaTest: 0.5, transparent: true, depthTest: false }));
-  objs.selPts.renderOrder = 11;
-  scene.add(objs.selPts);
-  requestRender();
+  if (removed) selItems = selItems.filter((it) => selKeys.has(elemKey(it.kind, it.i)));
+  inspecting = null;
+  lastPick = mode === 'replace' ? lastPick : null;
+  showHighlight();
+  updateSelBar();
+  showSelectionProps();
 }
 
-async function select(kind, i, focus) {
-  sel = { kind, i };
-  showHighlight();
-  $('btn-clear').hidden = false;
+function select(kind, i, focus) {
+  setSelection([{ kind, i }], 'replace');
   if (focus) {
-    const nodes = itemNodes(kind, i);
-    const pts = nodes.map(nodeVec);
+    const pts = itemNodes(kind, i).map(nodeVec);
     let size = 0;
     for (const p of pts) size = Math.max(size, p.distanceTo(pts[0]));
     if (pts.length) focusOn(pts, size);
   }
-  $('props-title').textContent = label(kind, i);
-  $('props').innerHTML = '<p class="hint">Loading…</p>';
-  try {
-    const sections = await backend.details(kind, i);
-    if (!sel || sel.kind !== kind || sel.i !== i) return;
-    let extra = [];
-    if (kind === 'element') {
-      extra = [{ title: 'Nodes', rows: elemNodes(i).map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) }];
-    }
-    renderSections(extra.concat(sections), kind === 'node');
-    $('status').textContent = label(kind, i);
-  } catch (e) {
-    $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
-  }
 }
 
-function clearSelection() {
-  sel = null; showHighlight();
-  $('btn-clear').hidden = true;
-  $('props-title').textContent = 'Properties';
-  $('props').innerHTML = '';
+function clearSelection() { setSelection([], 'replace'); }
+
+const selectedElems = () => selItems.filter((it) => it.kind === 'element').map((it) => it.i);
+
+function showHighlight() {
+  for (const k of ['selLine', 'selPts']) {
+    if (objs[k]) { scene.remove(objs[k]); objs[k].geometry.dispose(); objs[k].material.dispose(); objs[k] = null; }
+  }
+  if (!G || !selItems.length) { requestRender(); return; }
+  const lines = [], nodes = new Set();
+  const seg = (a, b) => { lines.push(P[3 * a], P[3 * a + 1], P[3 * a + 2], P[3 * b], P[3 * b + 1], P[3 * b + 2]); };
+  for (const { kind, i } of selItems) {
+    if (kind === 'element') {
+      if (!elemShown(i)) continue;
+      const ns = elemNodes(i), k = ns.length;
+      if (k === 2) seg(ns[0], ns[1]); else if (k > 2) for (let j = 0; j < k; j++) seg(ns[j], ns[(j + 1) % k]);
+      // node dots for small selections, and always for one-node and zero-length elements
+      if (selItems.length <= 2000 || k === 1 || zeroE[i]) for (const n of ns) nodes.add(n);
+    } else if (kind === 'constraint') {
+      const ns = itemNodes(kind, i);
+      for (let j = 1; j < ns.length; j++) seg(ns[0], ns[j]);
+      for (const n of ns) nodes.add(n);
+    } else for (const n of itemNodes(kind, i)) nodes.add(n);
+  }
+  if (lines.length) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(lines), 3));
+    objs.selLine = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0xf5c542, depthTest: false }));
+    objs.selLine.renderOrder = 10;
+    scene.add(objs.selLine);
+  }
+  if (nodes.size) {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(nodePos([...nodes]), 3));
+    objs.selPts = new THREE.Points(g, new THREE.PointsMaterial({
+      color: 0xf5c542, size: nodes.size === 1 ? 12 : 8, sizeAttenuation: false,
+      map: DOT, alphaTest: 0.5, transparent: true, depthTest: false }));
+    objs.selPts.renderOrder = 11;
+    scene.add(objs.selPts);
+  }
+  requestRender();
+}
+
+function updateSelBar() {
+  if (!G) return;
+  $('selbar').hidden = false;
+  const n = selItems.length, ne = selectedElems().length;
+  let txt = n ? `${n.toLocaleString()} selected` + (ne && ne !== n ? ` (${ne.toLocaleString()} elements)` : '') : 'Nothing selected';
+  let nh = 0;
+  for (let e = 0; e < NE; e++) nh += hiddenE[e];
+  const extra = [];
+  if (isoE) extra.push('isolated');
+  if (nh) extra.push(`${nh.toLocaleString()} hidden`);
+  if (extra.length) txt += ' · ' + extra.join(', ');
+  $('sel-count').textContent = txt;
+  $('sb-isolate').disabled = $('sb-hide').disabled = $('sb-zoom').disabled = !ne && !n;
+  $('sb-showall').disabled = !isoE && !nh;
+  $('sb-back').disabled = !visStack.length;
+}
+
+// ------------------------------------------------------------------ isolate, hide, show all, invert, back
+function pushVis() {
+  visStack.push({ hidden: hiddenE.slice(), iso: isoE && isoE.slice() });
+  if (visStack.length > 30) visStack.shift();
+}
+
+function isolateSelection() {
+  const els = selectedElems();
+  if (!els.length) { status('Select elements to isolate them.'); return; }
+  pushVis();
+  isoE = new Uint8Array(NE);
+  for (const e of els) isoE[e] = 1;
+  applyVisibility();
+  status(`Isolated ${els.length.toLocaleString()} element(s). Show all (U) or Back (B) to return.`);
+}
+
+function hideSelection() {
+  const els = selectedElems();
+  if (!els.length) { status('Select elements to hide them.'); return; }
+  pushVis();
+  for (const e of els) hiddenE[e] = 1;
+  setSelection(els.map((e) => ({ kind: 'element', i: e })), 'remove');
+  applyVisibility();
+  status(`Hid ${els.length.toLocaleString()} element(s). Show all (U) or Back (B) to return.`);
+}
+
+function showAll() {
+  if (!isoE && !hiddenE.some((v) => v)) return;
+  pushVis();
+  hiddenE.fill(0); isoE = null;
+  applyVisibility();
+  status('All elements shown again (legend ticks and range still apply).');
+}
+
+function visBack() {
+  const s = visStack.pop();
+  if (!s) return;
+  hiddenE = s.hidden; isoE = s.iso;
+  applyVisibility();
+}
+
+function invertSelection() {
+  const out = [];
+  for (let e = 0; e < NE; e++) if (elemShown(e) && !selElem[e]) out.push({ kind: 'element', i: e });
+  setSelection(out, 'replace');
+}
+
+function zoomToSelection() {
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const { kind, i } of selItems) for (const n of itemNodes(kind, i)) {
+    for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], P[3 * n + k]); mx[k] = Math.max(mx[k], P[3 * n + k]); }
+  }
+  if (mn[0] > mx[0]) return;
+  const pad = radius * 0.02;
+  fitBox([mn.map((v) => v - pad), mx.map((v) => v + pad)], null);
 }
 
 // ------------------------------------------------------------------ property panel
+let PROPS_HINT = '';
 let elemByName = null;
 function elemIndex(name) {
   if (!elemByName) { elemByName = new Map(); G.elements.names.forEach((n, i) => { if (!elemByName.has(n)) elemByName.set(n, i); }); }
@@ -1050,13 +1765,19 @@ function fmtValue(v) {
   if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(+v.toPrecision(12));
   if (typeof v === 'boolean') return v ? 'true' : 'false';
   if (v === null || v === undefined) return '';
+  if (Array.isArray(v)) return v.map((x) => (typeof x === 'number' ? fmtNum(x) : fmtValue(x))).join(', ');
   if (typeof v === 'object') return JSON.stringify(v);
   return String(v);
 }
 
-function renderSections(sections, linkElements) {
+const isModelKind = (k) => k === 'node' || k === 'element' || k === 'constraint' || k === 'load';
+function openLink(kind, i) { if (isModelKind(kind)) select(kind, i, true); else inspect(kind, i); }
+
+// sections: [{title, rows: [{k, v, s, n, link, act}]}]; head: DOM nodes shown first
+function renderSections(sections, linkElements, head = []) {
   const box = $('props');
   box.innerHTML = '';
+  for (const h of head) box.appendChild(h);
   for (const s of sections) {
     const h = document.createElement('h3'); h.textContent = s.title; box.appendChild(h);
     const tb = document.createElement('table');
@@ -1065,13 +1786,16 @@ function renderSections(sections, linkElements) {
       const tk = document.createElement('td'); tk.className = 'k'; tk.textContent = r.k;
       if (r.n && r.s === 'ok') tk.title = r.n;
       const tv = document.createElement('td'); tv.className = 'v ' + (r.s || '');
-      let text = fmtValue(r.v);
+      const text = fmtValue(r.v);
       const isLog = r.k === 'log' || r.k === 'error';
-      if (isLog) {
+      if (r.act) {
+        tk.innerHTML = ''; const a = document.createElement('a'); a.textContent = r.k; a.title = r.actTitle || '';
+        a.onclick = r.act; tk.appendChild(a); tv.textContent = text;
+      } else if (isLog) {
         const pre = document.createElement('pre'); pre.textContent = text; tv.appendChild(pre);
       } else if (r.link) {
         const a = document.createElement('a'); a.textContent = text;
-        a.onclick = () => select(r.link[0], r.link[1], true); tv.appendChild(a);
+        a.onclick = () => openLink(r.link[0], r.link[1]); tv.appendChild(a);
       } else if (linkElements && s.title.startsWith('Connected elements') && elemIndex(r.k) !== undefined) {
         tk.innerHTML = ''; const a = document.createElement('a'); a.textContent = r.k;
         a.onclick = () => select('element', elemIndex(r.k), true); tk.appendChild(a);
@@ -1096,8 +1820,182 @@ function renderSections(sections, linkElements) {
   }
 }
 
+function actions(list) {   // a row of buttons: [[text, fn, title]]
+  const d = document.createElement('div'); d.className = 'actions';
+  for (const [text, fn, title] of list) {
+    const b = document.createElement('button'); b.textContent = text; b.onclick = fn; if (title) b.title = title;
+    d.appendChild(b);
+  }
+  return d;
+}
+
+function showSelectionProps() {
+  const n = selItems.length;
+  $('btn-clear').hidden = !n;
+  if (!n) { $('props-title').textContent = 'Properties'; $('props').innerHTML = PROPS_HINT; return; }
+  if (n === 1) { showItem(selItems[0].kind, selItems[0].i); return; }
+  $('props-title').textContent = `${n.toLocaleString()} items selected`;
+  renderSections(selectionSummary(), false,
+    [actions([['Isolate', isolateSelection, 'Show only the selected elements (I)'], ['Hide', hideSelection, 'Hide the selected elements (H)'],
+      ['Zoom to', zoomToSelection, 'Zoom to the selection (Z)']])]);
+}
+
+async function showItem(kind, i) {
+  $('props-title').textContent = label(kind, i);
+  $('props').innerHTML = '<p class="hint">Loading…</p>';
+  try {
+    const sections = await backend.details(kind, i);
+    if (selItems.length !== 1 || selItems[0].kind !== kind || selItems[0].i !== i || inspecting) return;
+    let extra = [];
+    const head = [];
+    if (kind === 'element') extra = elementExtra(i);
+    if (kind === 'constraint') { extra = constraintExtra(i); head.push(constraintActions(i)); }
+    renderSections(extra.concat(sections), kind === 'node', head);
+    status(label(kind, i));
+  } catch (e) {
+    $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
+  }
+}
+
+function elementExtra(e) {
+  const ns = elemNodes(e);
+  const rows = [{ k: 'member type', v: MK.kinds[MK.kind[e]].name + (MK.guessed[e] ? ' (guessed from the geometry: the name matches no prefix)' : ' (from the name prefix)') }];
+  if (ns.length === 2) rows.push({ k: 'length', v: +nodeVec(ns[0]).distanceTo(nodeVec(ns[1])).toPrecision(6) });
+  const where = storeyText(absZ(elemCent[3 * e + UI]));
+  if (where) rows.push({ k: 'level', v: where });
+  if (!elemShown(e)) rows.push({ k: 'shown', v: 'no (hidden, filtered or switched off in the legend)' });
+  return [{ title: 'Member', rows },
+    { title: 'Nodes', rows: ns.map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) }];
+}
+
+function constraintGeom(i) {
+  const C = G.constraints, m = C.master[i], sl = Array.from(C.slaves.slice(C.offsets[i], C.offsets[i + 1]));
+  const pa = AN.planAxes(UI);
+  const arms = sl.map((s) => Math.hypot(P[3 * s + pa[0]] - P[3 * m + pa[0]], P[3 * s + pa[1]] - P[3 * m + pa[1]]));
+  const ext = pa.map((a) => { const v = [m, ...sl].map((n) => P[3 * n + a]); return Math.max(...v) - Math.min(...v); });
+  const dz = Math.max(0, ...sl.map((s) => Math.abs(P[3 * s + UI] - P[3 * m + UI])));
+  const k = levelNear(absZ(P[3 * m + UI]), Math.max(LV.tol * 10, radius * 1e-4));
+  return { m, sl, arms, ext, dz, level: k };
+}
+
+function constraintExtra(i) {
+  const g = constraintGeom(i), ax = ['x', 'y', 'z'], pa = AN.planAxes(UI);
+  const longest = g.arms.length ? g.arms.indexOf(Math.max(...g.arms)) : -1;
+  const rows = [
+    { k: 'master node', v: G.nodes.names[g.m], link: ['node', g.m] },
+    { k: 'level', v: g.level >= 0 ? `${LV.levels[g.level].name} (${ax[UI]} = ${fmtNum(LV.levels[g.level].z)})` : `${ax[UI]} = ${fmtNum(absZ(P[3 * g.m + UI]))} (no level)` },
+    { k: 'slave nodes', v: g.sl.length },
+    { k: 'plan extent', v: `${fmtNum(+g.ext[0].toPrecision(6))} (${ax[pa[0]]}) × ${fmtNum(+g.ext[1].toPrecision(6))} (${ax[pa[1]]})` },
+  ];
+  if (longest >= 0) {
+    rows.push({ k: 'longest arm (plan)', v: `${fmtNum(+g.arms[longest].toPrecision(6))} to node ${G.nodes.names[g.sl[longest]]}`, link: ['node', g.sl[longest]] });
+    rows.push({ k: 'mean arm (plan)', v: +(g.arms.reduce((a, b) => a + b, 0) / g.arms.length).toPrecision(6) });
+  }
+  rows.push({ k: `largest ${ax[UI]} difference to master`, v: +g.dz.toPrecision(6) });
+  return [{ title: 'Geometry (computed in the viewer)', rows }];
+}
+
+function constraintActions(i) {
+  const g = constraintGeom(i), list = [];
+  if (g.level >= 0) list.push([`Show in plan (${LV.levels[g.level].name})`, () => { enterPlan(g.level); select('constraint', i, false); }, 'Plan view of this level']);
+  list.push(['Zoom to', zoomToSelection]);
+  return actions(list);
+}
+
+function selectionSummary() {
+  const E = G.elements, els = selectedElems(), others = selItems.length - els.length;
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  let len = 0;
+  for (const e of els) {
+    const ns = elemNodes(e);
+    for (const n of ns) for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], P[3 * n + k]); mx[k] = Math.max(mx[k], P[3 * n + k]); }
+    if (ns.length === 2) len += Math.hypot(P[3 * ns[1]] - P[3 * ns[0]], P[3 * ns[1] + 1] - P[3 * ns[0] + 1], P[3 * ns[1] + 2] - P[3 * ns[0] + 2]);
+  }
+  const ax = ['x', 'y', 'z'];
+  const rows = [{ k: 'elements', v: els.length }];
+  if (others) rows.push({ k: 'other items', v: others });
+  if (els.length) {
+    rows.push({ k: 'total length (two-node elements)', v: +len.toPrecision(6) });
+    for (let k = 0; k < 3; k++) rows.push({ k: `${ax[k]} range`, v: `${fmtNum(+(mn[k] + center.getComponent(k)).toPrecision(7))} to ${fmtNum(+(mx[k] + center.getComponent(k)).toPrecision(7))}` });
+  }
+  const out = [{ title: 'Selection', rows }];
+  const group = (title, keyOf, nameOf, limit = 40) => {
+    const cnt = new Map();
+    for (const e of els) { const k = keyOf(e); cnt.set(k, (cnt.get(k) || 0) + 1); }
+    if (!cnt.size) return;
+    const list = [...cnt.entries()].sort((a, b) => b[1] - a[1]);
+    out.push({ title: `${title} (${list.length})`, rows: list.slice(0, limit).map(([k, n]) => ({
+      k: nameOf(k), v: n, actTitle: 'select only these',
+      act: () => setSelection(els.filter((e) => keyOf(e) === k).map((e) => ({ kind: 'element', i: e }))) }))
+      .concat(list.length > limit ? [{ k: `… ${list.length - limit} more`, v: '' }] : []) });
+  };
+  group('Member types', (e) => MK.kind[e], (k) => MK.kinds[k].name);
+  group('Element types', (e) => E.type[e], (k) => E.types[k]);
+  if (G.elem_section && G.defs?.section) group('Sections', (e) => G.elem_section[e], (k) => (k >= 0 ? G.defs.section.names[k] : '(none)'));
+  group('Levels', (e) => storeyText(absZ(elemCent[3 * e + UI])) || '–', (k) => k);
+  const shown = selItems.slice(0, 200);
+  out.push({ title: `Items${selItems.length > 200 ? ' (first 200)' : ''}`, rows: shown.map(({ kind, i }) => ({
+    k: kind === 'element' ? E.names[i] : kind === 'node' ? G.nodes.names[i] : `${kind} ${i}`,
+    v: kind === 'element' ? MK.kinds[MK.kind[i]].name : kind, link: [kind, i] })) });
+  return out;
+}
+
+// definitions (sections, element classes, materials) and tables: shown without changing the selection
+function defUsers(kind, i) {
+  const es = G.elem_section || [], ec = G.elem_class || [], out = [];
+  if (kind === 'section') { for (let e = 0; e < NE; e++) if (es[e] === i) out.push(e); }
+  else if (kind === 'class') { for (let e = 0; e < NE; e++) if (ec[e] === i) out.push(e); }
+  else if (kind === 'material') {
+    const secs = new Set();
+    (G.section_materials || []).forEach((ms, s) => { if ((ms || []).includes(i)) secs.add(s); });
+    for (let e = 0; e < NE; e++) if (secs.has(es[e])) out.push(e);
+  }
+  return out;
+}
+
+function usedCounts(kind) {
+  const n = G.defs?.[kind]?.names.length || 0, c = new Int32Array(n);
+  const es = G.elem_section || [], ec = G.elem_class || [];
+  if (kind === 'section') { for (let e = 0; e < NE; e++) if (es[e] >= 0 && es[e] < n) c[es[e]]++; }
+  else if (kind === 'class') { for (let e = 0; e < NE; e++) if (ec[e] >= 0 && ec[e] < n) c[ec[e]]++; }
+  else if (kind === 'material') {
+    const bySec = usedCounts('section');
+    (G.section_materials || []).forEach((ms, s) => { for (const m of new Set(ms || [])) if (m >= 0 && m < n) c[m] += bySec[s] || 0; });
+  }
+  return c;
+}
+
+async function inspect(kind, i) {
+  if (isModelKind(kind)) { select(kind, i, true); return; }
+  inspecting = { kind, i };
+  $('props-title').textContent = label(kind, i);
+  $('btn-clear').hidden = false;
+  $('props').innerHTML = '<p class="hint">Loading…</p>';
+  try {
+    const sections = await backend.details(kind, i);
+    if (!inspecting || inspecting.kind !== kind || inspecting.i !== i) return;
+    const users = defUsers(kind, i), head = [];
+    const asItems = () => users.map((e) => ({ kind: 'element', i: e }));
+    head.push(actions([
+      [`Select users (${users.length.toLocaleString()})`, () => { setSelection(asItems()); status(`${users.length} element(s) use ${label(kind, i)}`); }, 'Select the elements that use it'],
+      ['Add to selection', () => setSelection(asItems(), 'add')],
+      ['Isolate users', () => { setSelection(asItems()); isolateSelection(); }, 'Show only the elements that use it'],
+    ]));
+    if (kind === 'section') {
+      const p = (G.section_profile || [])[i], pr = p >= 0 ? G.solid?.profiles?.[p] : null;
+      const fig = document.createElement('div'); fig.className = 'secfig';
+      if (pr) {
+        fig.innerHTML = sectionSvg(pr, lengthUnit) + '<p class="note">Outline as drawn in the extruded view (height along the ' +
+          'element\'s orientation direction). ' + (G.kind === 'opensees' ? '' : 'Reinforcement bar positions are not decoded, so bars are not drawn.') + '</p>';
+      } else fig.innerHTML = '<p class="note">No outline: this section type is not drawn in the extruded view.</p>';
+      head.push(fig);
+    }
+    renderSections(sections, false, head);
+  } catch (e) { $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`; }
+}
+
 async function showTable(name) {
-  sel = null; showHighlight();
+  inspecting = { kind: 'table', i: name };
   $('btn-clear').hidden = false;
   $('props-title').textContent = name;
   $('props').innerHTML = '<p class="hint">Loading…</p>';
@@ -1105,6 +2003,561 @@ async function showTable(name) {
     renderSections(await backend.table(name), false);
   } catch (e) { $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`; }
 }
+
+// ------------------------------------------------------------------ range panel
+function bound(sel, inp, side) {   // range limit from a level select and a value input
+  const v = sel.value;
+  if (v === '') return null;
+  if (v === 'z') {
+    const z = parseFloat(inp.value);
+    if (!Number.isFinite(z)) return null;
+    const k = levelNear(z, snapTol());
+    return k >= 0 ? { z: LV.levels[k].z, level: k, side } : { z, level: null, side: 0 };
+  }
+  const k = +v;
+  return { z: LV.levels[k].z, level: k, side };
+}
+function snapTol() {   // typed heights this close to a level snap to it
+  const L = LV.levels;
+  if (L.length < 2) return LV.tol * 10;
+  const h = []; for (let k = 1; k < L.length; k++) h.push(L[k].z - L[k - 1].z);
+  h.sort((a, b) => a - b);
+  return 0.02 * h[h.length >> 1];
+}
+
+function fillLevelSelect(sel, withNone, noneText = '(no limit)') {
+  const old = sel.value;
+  sel.innerHTML = (withNone ? `<option value="">${noneText}</option>` : '') +
+    LV.levels.map((l, k) => `<option value="${k}">${esc(l.name)} · ${fmtNum(+l.z.toPrecision(7))}</option>`).join('') +
+    (withNone ? '<option value="z">typed value</option>' : '');
+  if ([...sel.options].some((o) => o.value === old)) sel.value = old;
+}
+
+function syncRangeUI() {
+  for (const b of document.querySelectorAll('#range-mode button')) b.classList.toggle('on', b.dataset.rmode === range.mode);
+  for (const [b, sel, inp] of [[range.lo, $('range-from'), $('range-from-z')], [range.hi, $('range-to'), $('range-to-z')]]) {
+    if (!b) { sel.value = ''; inp.value = ''; }
+    else if (b.level !== null && b.level !== undefined) { sel.value = String(b.level); inp.value = fmtNum(+b.z.toPrecision(7)); }
+    else { sel.value = 'z'; inp.value = fmtNum(+b.z.toPrecision(7)); }
+  }
+  const ids = [['box-x0', 'box-x1'], ['box-y0', 'box-y1']];
+  range.box.forEach(([lo, hi], j) => { $(ids[j][0]).value = lo ?? ''; $(ids[j][1]).value = hi ?? ''; });
+  const pa = AN.planAxes(UI), ax = ['x', 'y', 'z'];
+  $('box-x-label').textContent = ax[pa[0]]; $('box-y-label').textContent = ax[pa[1]];
+}
+
+function updateRangeNote() {
+  const el = $('range-note');
+  if (!G) return;
+  const ax = ['x', 'y', 'z'][UI], parts = [];
+  const zlo = boundZ(range.lo), zhi = boundZ(range.hi);
+  if (zlo !== null || zhi !== null) {
+    parts.push(`${ax} from ${zlo === null ? '−∞' : fmtNum(+zlo.toPrecision(6))} to ${zhi === null ? '+∞' : fmtNum(+zhi.toPrecision(6))}`);
+  }
+  if (range.box.some(([lo, hi]) => lo !== null || hi !== null)) parts.push('plan box');
+  if (range.slice) parts.push(`slice ${fmtNum(+(2 * range.slice.half).toPrecision(4))} thick`);
+  if (!parts.length) { el.textContent = 'No range: the whole model is shown.'; return; }
+  el.textContent = (range.mode === 'clip' ? 'Clip: members are cut at ' : 'Filter: members whose centre lies in ') + parts.join(', ') +
+    ((range.lo?.level ?? null) !== null || (range.hi?.level ?? null) !== null
+      ? '. A limit at a level sits half the depth of its floor members beyond it, so that floor stays whole.' : '.');
+}
+
+function rangeChanged(fromUser = true) {
+  if (fromUser && special) { special = null; savedView = null; updateViewbar(); }
+  computeHS();
+  applyVisibility();
+  syncRangeUI();
+}
+
+function readRangeUI() {
+  range.lo = bound($('range-from'), $('range-from-z'), -1);
+  range.hi = bound($('range-to'), $('range-to-z'), 1);
+  const num = (id) => { const v = parseFloat($(id).value); return Number.isFinite(v) ? v : null; };
+  range.box = [[num('box-x0'), num('box-x1')], [num('box-y0'), num('box-y1')]];
+  rangeChanged();
+}
+
+function boxAroundSelection() {
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const { kind, i } of selItems) for (const n of itemNodes(kind, i)) {
+    for (let k = 0; k < 3; k++) { const v = P[3 * n + k] + center.getComponent(k); mn[k] = Math.min(mn[k], v); mx[k] = Math.max(mx[k], v); }
+  }
+  if (mn[0] > mx[0]) { status('Select something first: the box is drawn around the selection.'); return; }
+  const pad = radius * 0.01, pa = AN.planAxes(UI), r = (v) => +v.toPrecision(7);
+  range.box = pa.map((a) => [r(mn[a] - pad), r(mx[a] + pad)]);
+  range.lo = { z: r(mn[UI] - pad), level: null, side: 0 };
+  range.hi = { z: r(mx[UI] + pad), level: null, side: 0 };
+  range.slice = null;
+  rangeChanged();
+}
+
+function clearRange() {
+  if (special) exitSpecial();
+  range.lo = range.hi = range.slice = null; range.box = [[null, null], [null, null]];
+  rangeChanged();
+}
+
+// ------------------------------------------------------------------ levels panel
+function saveLevels() {
+  LV.edited = true;
+  store.set(levelKey(), LV.levels.map((l) => ({ z: l.z, name: l.name, base: !!l.base })));
+}
+
+function levelsChanged() {
+  LV.levels.sort((a, b) => a.z - b.z);
+  computeClearances();
+  for (const b of [range.lo, range.hi]) {   // keep range limits on the same heights
+    if (!b || b.level === null || b.level === undefined) continue;
+    const k = levelNear(b.z);
+    if (k >= 0) b.level = k; else { b.level = null; b.side = 0; }
+  }
+  if (special?.kind === 'plan' && !LV.levels[special.k]) exitSpecial();
+  buildLevels();
+  computeHS();
+  applyVisibility();
+  syncRangeUI();
+  updateViewbar();
+}
+
+function buildLevels() {
+  const L = LV.levels, ax = ['x', 'y', 'z'][UI];
+  $('levels-src').textContent = LV.edited ? 'Edited in this browser (saved for this file).'
+    : L.length ? `Detected from ${LV.source}${L.some((l) => l.base) ? ' and the lowest supports (base)' : ''}.` : 'No levels found.';
+  const tb = $('levels');
+  tb.innerHTML = `<tr><th>Name</th><th>${ax}</th><th>Storey</th><th></th></tr>`;
+  L.forEach((l, k) => {
+    const tr = document.createElement('tr');
+    const tn = document.createElement('td'), inp = document.createElement('input');
+    inp.value = l.name; inp.className = 'lname'; inp.spellcheck = false;
+    inp.onchange = () => { l.name = inp.value.trim() || l.name; saveLevels(); levelsChanged(); };
+    tn.appendChild(inp);
+    const tz = document.createElement('td'); tz.className = 'num'; tz.textContent = fmtNum(+l.z.toPrecision(7));
+    const th = document.createElement('td'); th.className = 'num'; th.textContent = k ? fmtNum(+(l.z - L[k - 1].z).toPrecision(5)) : '';
+    const ta = document.createElement('td'); ta.className = 'acts';
+    const bp = document.createElement('button'); bp.textContent = 'Plan'; bp.title = 'Plan view of this level, with the storey below';
+    bp.onclick = () => enterPlan(k);
+    const bx = document.createElement('button'); bx.textContent = '×'; bx.title = 'Remove this level';
+    bx.onclick = () => { L.splice(k, 1); saveLevels(); levelsChanged(); };
+    ta.append(bp, bx);
+    tr.append(tn, tz, th, ta); tb.appendChild(tr);
+  });
+  for (const sel of [$('range-from'), $('range-to')]) fillLevelSelect(sel, true);
+  fillLevelSelect($('plan-level'), false);
+  fillLevelSelect($('sbl-from'), false); fillLevelSelect($('sbl-to'), false);
+  buildGrids();
+}
+
+function addLevel() {
+  const z = parseFloat($('level-z').value);
+  if (!Number.isFinite(z)) { status('Type the height of the new level first.'); return; }
+  if (levelNear(z) >= 0) { status('There is already a level at that height.'); return; }
+  LV.levels.push({ z, name: `Z ${fmtNum(z)}`, base: false, source: 'edited' });
+  $('level-z').value = '';
+  saveLevels(); levelsChanged();
+}
+
+function redetectLevels() {
+  store.set(levelKey(), null);
+  LV.levels = LV.detected.map((l) => ({ ...l }));
+  LV.edited = false;
+  levelsChanged();
+}
+
+function buildGrids() {
+  const box = $('grids'); box.innerHTML = '';
+  const pa = AN.planAxes(UI), ax = ['x', 'y', 'z'];
+  if (!GRIDS.length) { box.textContent = 'No grid lines found (vertical members do not line up).'; return; }
+  for (const j of [0, 1]) {
+    const gs = GRIDS.filter((g) => g.axis === j).sort((a, b) => a.v - b.v);
+    if (!gs.length) continue;
+    const h = document.createElement('div'); h.className = 'grp'; h.textContent = `Lines at constant ${ax[pa[j]]}`; box.appendChild(h);
+    const row = document.createElement('div'); row.className = 'gridbtns';
+    for (const g of gs) {
+      const b = document.createElement('button');
+      b.textContent = fmtNum(+g.v.toPrecision(6)); b.title = `Elevation along ${ax[pa[j]]} = ${fmtNum(g.v)} (${g.n} vertical members on it)`;
+      b.onclick = () => gridElevation(g);
+      row.appendChild(b);
+    }
+    box.appendChild(row);
+  }
+}
+
+// ------------------------------------------------------------------ plan and elevation views
+function enterSpecial() {
+  if (!special) savedView = { range: structuredClone(range), slab: slabMode };
+}
+
+function exitSpecial() {
+  if (!special) return;
+  special = null;
+  if (savedView) {
+    Object.assign(range, savedView.range);
+    if (savedView.slab !== slabMode) setSlabMode(savedView.slab, false);
+  }
+  savedView = null;
+  computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
+}
+
+function updateViewbar() {
+  const vb = $('viewbar');
+  if (!special) { vb.hidden = true; return; }
+  vb.hidden = false;
+  $('vb-plan').hidden = special.kind !== 'plan';
+  if (special.kind === 'plan') {
+    const L = LV.levels, k = special.k;
+    $('plan-level').value = String(k);
+    $('vb-title').textContent = 'Plan';
+    $('vb-sub').textContent = k > 0 ? `floor and storey below (from ${L[k - 1].name})` : 'lowest level';
+  } else {
+    $('vb-title').textContent = 'Elevation';
+    $('vb-sub').textContent = special.title;
+  }
+}
+
+function enterPlan(k) {
+  const L = LV.levels;
+  if (!G || !L.length) { status('No levels: add one in the Levels tab.'); return; }
+  k = Math.max(0, Math.min(L.length - 1, k));
+  const first = special?.kind !== 'plan';
+  enterSpecial();
+  special = { kind: 'plan', k };
+  range.lo = k > 0 ? { z: L[k - 1].z, level: k - 1, side: 1 } : null;
+  range.hi = { z: L[k].z, level: k, side: 1 };
+  range.slice = null;
+  if (viewMode === 'solid' && slabMode === 'solid') setSlabMode('outline', false);
+  computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
+  if (first) { setProjection('ortho'); fitVisible(viewDir('top')); }
+  status(`Plan of ${L[k].name} (${['x', 'y', 'z'][UI]} = ${fmtNum(L[k].z)}): PgUp / PgDn for the next level`);
+}
+
+function sliceHalf() {
+  const t = parseFloat($('slice-t').value);
+  return (Number.isFinite(t) && t > 0 ? t : radius * 0.01) / 2;
+}
+
+// elevation looking square-on at the vertical plane through p0 (centred) along unit u
+function enterElevation(p0, u, title) {
+  enterSpecial();
+  if (savedView && slabMode !== savedView.slab) setSlabMode(savedView.slab, false);
+  const m = cross3(u, upVec()), nm = Math.hypot(...m);
+  for (let k = 0; k < 3; k++) m[k] /= nm;
+  special = { kind: 'elev', title, m };
+  range.slice = { p0, m, half: sliceHalf() };
+  range.lo = range.hi = null; range.box = [[null, null], [null, null]];
+  computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
+  setProjection('ortho');
+  fitVisible(new V3(...m));
+  status(`Elevation: ${title}, slice ${fmtNum(+(2 * range.slice.half).toPrecision(4))} thick`);
+}
+
+function gridElevation(g) {
+  const pa = AN.planAxes(UI), ax = ['x', 'y', 'z'];
+  const a = pa[g.axis], other = pa[1 - g.axis];
+  const p0 = [0, 0, 0]; p0[a] = g.v - center.getComponent(a);
+  const u = [0, 0, 0]; u[other] = 1;
+  enterElevation(p0, u, `${ax[a]} = ${fmtNum(+g.v.toPrecision(7))}`);
+}
+
+// section line drawn with two clicks in a top view
+function startDrawLine() {
+  if (!G) return;
+  if (special?.kind !== 'plan') { setProjection('ortho'); fitVisible(viewDir('top')); }
+  const z = special?.kind === 'plan' ? LV.levels[special.k].z - center.getComponent(UI) : controls.target.getComponent(UI);
+  drawing = { pts: [], z };
+  $('viewport').classList.add('drawing');
+  status('Click two points for the section line (nodes snap). Esc cancels.');
+}
+
+function stopDrawLine() {
+  drawing = null;
+  $('viewport').classList.remove('drawing');
+  $('draw-line').setAttribute('visibility', 'hidden');
+}
+
+function planPoint(x, y) {   // point on the drawing plane under the cursor, snapped to a shown node
+  projectNodes();
+  let best = -1, bd = 10;
+  for (let n = 0; n < NN; n++) {
+    if (!nodeVis[n] || !screen[4 * n + 3]) continue;
+    const d = Math.hypot(screen[4 * n] - x, screen[4 * n + 1] - y);
+    if (d < bd && (!clipOn() || inRegionNode(n))) { bd = d; best = n; }
+  }
+  if (best >= 0) { const p = [P[3 * best], P[3 * best + 1], P[3 * best + 2]]; p[UI] = drawing.z; return p; }
+  raycaster.setFromCamera(new THREE.Vector2(x / canvas.clientWidth * 2 - 1, 1 - y / canvas.clientHeight * 2), camera);
+  const n = new V3(...upVec()), hit = new V3();
+  if (!raycaster.ray.intersectPlane(new THREE.Plane(n, -drawing.z), hit)) return null;
+  return hit.toArray();
+}
+
+function addDrawPoint(x, y) {
+  const p = planPoint(x, y);
+  if (!p) return;
+  drawing.pts.push(p);
+  if (drawing.pts.length < 2) return;
+  const [a, b] = drawing.pts, pa = AN.planAxes(UI);
+  const u = [0, 0, 0]; u[pa[0]] = b[pa[0]] - a[pa[0]]; u[pa[1]] = b[pa[1]] - a[pa[1]];
+  const L = Math.hypot(...u);
+  stopDrawLine();
+  if (L < radius * 1e-4) { status('The two points coincide: no section line.'); return; }
+  for (let k = 0; k < 3; k++) u[k] /= L;
+  const ax = ['x', 'y', 'z'], c = (p, k) => fmtNum(+(p[k] + center.getComponent(k)).toPrecision(6));
+  enterElevation(a, u, `line (${c(a, pa[0])}, ${c(a, pa[1])}) → (${c(b, pa[0])}, ${c(b, pa[1])}) in ${ax[pa[0]]}${ax[pa[1]]}`);
+}
+
+function drawRubber(x, y) {
+  const ln = $('draw-line');
+  if (!drawing?.pts.length) { ln.setAttribute('visibility', 'hidden'); return; }
+  const A = projector()(...drawing.pts[0], [0, 0, 0, 0]);
+  ln.setAttribute('x1', A[0]); ln.setAttribute('y1', A[1]);
+  ln.setAttribute('x2', x); ln.setAttribute('y2', y);
+  ln.setAttribute('visibility', 'visible');
+}
+
+// ------------------------------------------------------------------ select by
+const SEL_BY = [['kind', 'Member type'], ['type', 'Element type'], ['class', 'Element class'], ['section', 'Section'],
+  ['level', 'Level range'], ['name', 'Name pattern'], ['connected', 'Connected to the selection']];
+
+function globRe(pat) {
+  const parts = String(pat).split(/[,;\s]+/).filter(Boolean)
+    .map((p) => p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.'));
+  return parts.length ? new RegExp('^(?:' + parts.join('|') + ')$', 'i') : null;
+}
+
+function buildSelectBy() {
+  const sel = $('sel-by'), old = sel.value || 'kind';
+  sel.innerHTML = SEL_BY.filter(([k]) => (k !== 'class' && k !== 'section') || G?.defs?.[k])
+    .map(([k, t]) => `<option value="${k}">${k === 'class' && G?.defs?.class ? esc(defTitle('class')) : t}</option>`).join('');
+  sel.value = [...sel.options].some((o) => o.value === old) ? old : 'kind';
+  buildSelectByValue();
+}
+
+function buildSelectByValue() {
+  const by = $('sel-by').value, box = $('sel-by-value');
+  for (const el of box.querySelectorAll('[data-by]')) el.hidden = el.dataset.by !== by;
+  if (!G) return;
+  if (by === 'kind') $('sbv-kind').innerHTML = MK.kinds.map((k, i) => `<option value="${i}">${esc(k.name)} (${k.n.toLocaleString()})</option>`).join('');
+  if (by === 'type') {
+    const cnt = G.elements.types.map(() => 0);
+    for (const t of G.elements.type) cnt[t]++;
+    $('sbv-type').innerHTML = G.elements.types.map((t, i) => `<option value="${i}">${esc(t)} (${cnt[i].toLocaleString()})</option>`).join('');
+  }
+  if (by === 'class' || by === 'section') {
+    $('sbv-defs').innerHTML = (G.defs?.[by]?.names || []).slice(0, 5000).map((n) => `<option value="${esc(n)}"></option>`).join('');
+    $('sbv-pattern').placeholder = by === 'class' ? 'class name, wildcards * ?' : 'section name, wildcards * ?';
+  }
+  if (by === 'name') $('sbv-pattern').placeholder = 'e.g. WL* or CB1?, several separated by commas';
+  $('sbv-pattern').parentElement.hidden = !(by === 'class' || by === 'section' || by === 'name');
+}
+
+function selectByMatches() {
+  const by = $('sel-by').value, E = G.elements, out = [];
+  const shown = (e) => elemShown(e);
+  if (by === 'kind') { const k = +$('sbv-kind').value; for (let e = 0; e < NE; e++) if (shown(e) && MK.kind[e] === k) out.push(e); }
+  else if (by === 'type') { const t = +$('sbv-type').value; for (let e = 0; e < NE; e++) if (shown(e) && E.type[e] === t) out.push(e); }
+  else if (by === 'class' || by === 'section') {
+    const re = globRe($('sbv-pattern').value);
+    if (!re) return null;
+    const ok = new Set();
+    (G.defs?.[by]?.names || []).forEach((n, i) => { if (re.test(String(n))) ok.add(i); });
+    const of = by === 'class' ? (G.elem_class || []) : (G.elem_section || []);
+    for (let e = 0; e < NE; e++) if (shown(e) && ok.has(of[e])) out.push(e);
+  } else if (by === 'name') {
+    const re = globRe($('sbv-pattern').value);
+    if (!re) return null;
+    for (let e = 0; e < NE; e++) if (shown(e) && re.test(String(E.names[e]))) out.push(e);
+  } else if (by === 'level') {
+    const L = LV.levels;
+    if (!L.length) return null;
+    let k1 = +$('sbl-from').value, k2 = +$('sbl-to').value;
+    if (k1 > k2) [k1, k2] = [k2, k1];
+    const lo = L[k1].z - levelClr[k1], hi = L[k2].z + levelClr[k2];
+    for (let e = 0; e < NE; e++) {
+      if (!shown(e)) continue;
+      const z = absZ(elemCent[3 * e + UI]);
+      if (z >= lo && z <= hi) out.push(e);
+    }
+  } else if (by === 'connected') {
+    const mark = new Uint8Array(NN);
+    for (const { kind, i } of selItems) for (const n of itemNodes(kind, i)) mark[n] = 1;
+    for (let e = 0; e < NE; e++) {
+      if (!shown(e) || selElem[e]) continue;
+      for (let j = E.offsets[e]; j < E.offsets[e + 1]; j++) if (mark[E.conn[j]]) { out.push(e); break; }
+    }
+  }
+  return out;
+}
+
+function runSelectBy(mode) {
+  if (!G) return;
+  const found = selectByMatches();
+  if (found === null) { status('Give a value to select by.'); return; }
+  const items = found.map((e) => ({ kind: 'element', i: e }));
+  if (mode === 'within') {
+    const f = new Set(found);
+    setSelection(selectedElems().filter((e) => f.has(e)).map((e) => ({ kind: 'element', i: e })), 'replace');
+  } else setSelection(items, mode);
+  status(`${found.length.toLocaleString()} shown element(s) match; ${selItems.length.toLocaleString()} selected now`);
+}
+
+// ------------------------------------------------------------------ definitions tab and table drawer
+function buildDefsTab() {
+  const box = $('defs-list'); box.innerHTML = '';
+  const kinds = DEF_KINDS.filter((k) => G.defs?.[k]);
+  for (const k of kinds) {
+    const b = document.createElement('button');
+    b.innerHTML = `<span>${esc(G.defs[k].title)}</span><span class="n">${G.defs[k].names.length.toLocaleString()}</span>`;
+    b.onclick = () => openDrawer(k);
+    b.disabled = !G.defs[k].names.length;
+    box.appendChild(b);
+  }
+  const C = G.constraints;
+  if (C?.master.length) {
+    const b = document.createElement('button');
+    b.innerHTML = `<span>Constraints (diaphragms, rigid links)</span><span class="n">${C.master.length.toLocaleString()}</span>`;
+    b.onclick = () => openDrawer('constraint');
+    box.appendChild(b);
+  }
+  if (!box.children.length) box.textContent = '(no definitions in this model)';
+}
+
+let drawerKind = null, drawerSort = null;
+function drawerKinds() {
+  return DEF_KINDS.filter((k) => G.defs?.[k]).concat(G.constraints?.master.length ? ['constraint'] : []);
+}
+
+function drawerData(kind) {
+  if (kind === 'constraint') {
+    const C = G.constraints, rows = [], ax = ['x', 'y', 'z'];
+    for (let i = 0; i < C.master.length; i++) {
+      const g = constraintGeom(i);
+      rows.push({ id: i, cells: [i + 1, C.types[C.type[i]], G.nodes.names[g.m], g.level >= 0 ? LV.levels[g.level].name : fmtNum(+absZ(P[3 * g.m + UI]).toPrecision(6)),
+        g.sl.length, `${fmtNum(+g.ext[0].toPrecision(4))} × ${fmtNum(+g.ext[1].toPrecision(4))}`,
+        g.arms.length ? +Math.max(...g.arms).toPrecision(5) : 0] });
+    }
+    return { title: 'Constraints', cols: ['#', 'Type', 'Master node', `Level (or ${ax[UI]})`, 'Slave nodes', 'Plan extent', 'Longest arm'], rows };
+  }
+  const D = G.defs[kind], used = usedCounts(kind);
+  const usedTitle = kind === 'material' ? 'Used by (elements)' : 'Used by';
+  return { title: D.title, cols: ['Name', usedTitle, ...D.cols],
+    rows: D.names.map((n, i) => ({ id: i, cells: [n, used[i], ...(D.rows[i] || [])] })) };
+}
+
+function openDrawer(kind) {
+  drawerKind = kind; drawerSort = null;
+  $('drawer').hidden = false;
+  const tabs = $('drawer-tabs'); tabs.innerHTML = '';
+  for (const k of drawerKinds()) {
+    const b = document.createElement('button');
+    b.textContent = k === 'constraint' ? 'Constraints' : G.defs[k].title;
+    b.classList.toggle('on', k === kind);
+    b.onclick = () => openDrawer(k);
+    tabs.appendChild(b);
+  }
+  renderDrawer();
+  requestRender();
+}
+
+function closeDrawer() { $('drawer').hidden = true; drawerKind = null; requestRender(); }
+
+const cellText = (v) => (Array.isArray(v) ? v.map((x) => (typeof x === 'number' ? fmtNum(x) : String(x))).join(', ')
+  : typeof v === 'number' ? fmtNum(v) : String(v ?? ''));
+
+function renderDrawer() {
+  if (!drawerKind) return;
+  const data = drawerData(drawerKind);
+  const q = $('drawer-filter').value.trim().toLowerCase();
+  let rows = data.rows;
+  if (q) rows = rows.filter((r) => r.cells.some((c) => cellText(c).toLowerCase().includes(q)));
+  if (drawerSort) {
+    const [c, dir] = drawerSort;
+    rows = rows.slice().sort((a, b) => {
+      const x = a.cells[c], y = b.cells[c];
+      const r = typeof x === 'number' && typeof y === 'number' ? x - y : cellText(x).localeCompare(cellText(y), undefined, { numeric: true });
+      return dir * r;
+    });
+  }
+  const LIMIT = 3000;
+  $('drawer-count').textContent = `${rows.length.toLocaleString()} of ${data.rows.length.toLocaleString()} rows` + (rows.length > LIMIT ? ` (first ${LIMIT} shown)` : '');
+  const t = $('drawer-table'); t.innerHTML = '';
+  const thead = document.createElement('thead'), trh = document.createElement('tr');
+  data.cols.forEach((c, j) => {
+    const th = document.createElement('th');
+    th.textContent = c + (drawerSort?.[0] === j ? (drawerSort[1] > 0 ? ' ▲' : ' ▼') : '');
+    th.title = 'Sort';
+    th.onclick = () => { drawerSort = drawerSort?.[0] === j ? [j, -drawerSort[1]] : [j, 1]; renderDrawer(); };
+    trh.appendChild(th);
+  });
+  thead.appendChild(trh); t.appendChild(thead);
+  const tb = document.createElement('tbody');
+  for (const r of rows.slice(0, LIMIT)) {
+    const tr = document.createElement('tr');
+    for (const c of r.cells) {
+      const td = document.createElement('td'); td.textContent = cellText(c);
+      if (typeof c === 'number') td.className = 'num';
+      tr.appendChild(td);
+    }
+    tr.onclick = () => {
+      for (const x of tb.querySelectorAll('tr.on')) x.classList.remove('on');
+      tr.classList.add('on');
+      if (drawerKind === 'constraint') select('constraint', r.id, true); else inspect(drawerKind, r.id);
+    };
+    tb.appendChild(tr);
+  }
+  t.appendChild(tb);
+}
+
+// ------------------------------------------------------------------ model checks
+function buildChecks() {
+  const box = $('checks'); box.innerHTML = '';
+  for (const c of CHECKS) {
+    const d = document.createElement('div'); d.className = 'check' + (c.elems.length ? ' bad' : ' ok');
+    d.innerHTML = `<div class="ct"><span>${esc(c.title)}</span><span class="n">${c.elems.length.toLocaleString()}</span></div>` +
+      `<div class="note">${esc(c.note)}</div>`;
+    if (c.elems.length) {
+      const items = () => c.elems.map((e) => ({ kind: 'element', i: e }));
+      d.appendChild(actions([['Select', () => setSelection(items())], ['Isolate', () => { setSelection(items()); isolateSelection(); }]]));
+    }
+    box.appendChild(d);
+  }
+}
+
+// ------------------------------------------------------------------ member type prefixes (dialog)
+function prefixRow(pre = '', kind = '') {
+  const tr = document.createElement('tr');
+  tr.innerHTML = '<td><input class="pp" spellcheck="false"></td><td><input class="pk" list="kind-names" spellcheck="false"></td><td><button type="button" title="Remove">×</button></td>';
+  tr.querySelector('.pp').value = pre; tr.querySelector('.pk').value = kind;
+  tr.querySelector('button').onclick = () => tr.remove();
+  return tr;
+}
+
+function openPrefixes() {
+  const tb = $('prefix-rows'); tb.innerHTML = '';
+  for (const [p, k] of prefixTable()) tb.appendChild(prefixRow(p, k));
+  $('kind-names').innerHTML = AN.KIND_ORDER.map((k) => `<option value="${esc(k)}"></option>`).join('');
+  $('prefix-dlg').showModal();
+}
+
+function savePrefixes(table) {
+  store.set('seismoview-prefixes', table);
+  if (!G) return;
+  computeKinds();
+  CHECKS = AN.modelChecks(G, UI, MK);
+  buildKindLegend(); buildChecks(); buildSelectBy();
+  applyVisibility(); applyColors();
+  showSelectionProps();
+}
+
+$('prefix-add').onclick = () => $('prefix-rows').appendChild(prefixRow());
+$('prefix-reset').onclick = () => {
+  const tb = $('prefix-rows'); tb.innerHTML = '';
+  for (const [p, k] of AN.DEFAULT_PREFIXES) tb.appendChild(prefixRow(p, k));
+};
+$('prefix-form').addEventListener('submit', (e) => {
+  if (e.submitter?.value !== 'save') return;
+  const rows = [...$('prefix-rows').querySelectorAll('tr')]
+    .map((tr) => [tr.querySelector('.pp').value.trim(), tr.querySelector('.pk').value.trim()]).filter(([p, k]) => p && k);
+  savePrefixes(rows);
+});
 
 // ------------------------------------------------------------------ left panel
 function buildInfo(geo) {
@@ -1116,24 +2569,48 @@ function buildInfo(geo) {
     const b = document.createElement('button'); b.textContent = t; b.onclick = () => showTable(t);
     $('tables').appendChild(b);
   }
+  buildLevels();
+  syncRangeUI();
+  buildSelectBy();
+  buildDefsTab();
+  buildChecks();
+  if (drawerKind && !drawerKinds().includes(drawerKind)) closeDrawer(); else if (drawerKind) openDrawer(drawerKind);
 }
 
-function buildLegend(typeColor) {
-  const E = G.elements;
-  const counts = E.types.map(() => 0);
+function legendRow(box, color, name, n, checked, onchange, title = '') {
+  const l = document.createElement('label');
+  const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = checked; cb.onchange = () => onchange(cb.checked);
+  const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = color;
+  const nm = document.createElement('span'); nm.innerHTML = name;
+  const c = document.createElement('span'); c.className = 'n'; c.textContent = n.toLocaleString();
+  if (title) l.title = title;
+  l.append(cb, sw, nm, c); box.appendChild(l);
+}
+
+function buildLegend() {
+  const E = G.elements, counts = E.types.map(() => 0);
   for (const t of E.type) counts[t]++;
   const box = $('legend'); box.innerHTML = '';
-  E.types.forEach((name, t) => {
-    const l = document.createElement('label');
-    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = true;
-    cb.onchange = () => { typeVisible[t] = cb.checked; applyVisibility(); };
-    const sw = document.createElement('span'); sw.className = 'sw'; sw.style.background = '#' + typeColor[t].getHexString();
-    const nm = document.createElement('span'); nm.textContent = name;
-    const n = document.createElement('span'); n.className = 'n'; n.textContent = counts[t].toLocaleString();
-    l.append(cb, sw, nm, n); box.appendChild(l);
-  });
+  E.types.forEach((name, t) => legendRow(box, '#' + typeColors[t].getHexString(), esc(name), counts[t], typeVisible[t],
+    (v) => { typeVisible[t] = v; applyVisibility(); }));
   if (!E.types.length) box.textContent = '(no elements)';
 }
+
+function buildKindLegend() {
+  const box = $('kind-legend'); box.innerHTML = '';
+  MK.kinds.forEach((k, i) => {
+    const g = k.guessed ? ` <span class="guess">${k.guessed === k.n ? 'guessed' : `${k.guessed.toLocaleString()} guessed`}</span>` : '';
+    legendRow(box, k.color, esc(k.name) + g, k.n, kindVisible[i], (v) => { kindVisible[i] = v; applyVisibility(); },
+      k.guessed ? 'guessed: the names match no prefix, so the type comes from the geometry' : '');
+  });
+  if (!MK.kinds.length) box.textContent = '(no elements)';
+}
+
+function showTab(name) {
+  for (const b of document.querySelectorAll('#left-tabs button')) b.classList.toggle('on', b.dataset.tab === name);
+  for (const t of document.querySelectorAll('#left .tab')) t.hidden = t.id !== 'tab-' + name;
+}
+for (const b of document.querySelectorAll('#left-tabs button')) b.onclick = () => showTab(b.dataset.tab);
 
 // ------------------------------------------------------------------ search
 let searchHits = [], searchActive = 0;
@@ -1152,16 +2629,17 @@ function runSearch(q) {
     }
   };
   scan(G.nodes.names, 'node'); scan(G.elements.names, 'element');
-  for (const r of res) r.sort((a, b) => String(a[0] === 'node' ? G.nodes.names[a[1]] : G.elements.names[a[1]]).length
-    - String(b[0] === 'node' ? G.nodes.names[b[1]] : G.elements.names[b[1]]).length);
+  for (const k of DEF_KINDS) if (G.defs?.[k]) scan(G.defs[k].names, k);
+  const nameOf = ([kind, i]) => String(kind === 'node' ? G.nodes.names[i] : kind === 'element' ? G.elements.names[i] : G.defs[kind].names[i]);
+  for (const r of res) r.sort((a, b) => nameOf(a).length - nameOf(b).length);
   searchHits = res.flat().slice(0, 60);
   searchActive = 0;
   box.innerHTML = searchHits.length ? '' : '<div class="none">no match</div>';
   searchHits.forEach(([kind, i], j) => {
     const d = document.createElement('div');
-    const name = kind === 'node' ? G.nodes.names[i] : G.elements.names[i];
-    const type = kind === 'node' ? 'node' : G.elements.types[G.elements.type[i]];
-    d.innerHTML = `<span class="k">${kind === 'node' ? 'N' : 'E'}</span><span>${esc(name)}</span><span class="t">${esc(type)}</span>`;
+    const tag = kind === 'node' ? 'N' : kind === 'element' ? 'E' : kind === 'section' ? 'S' : kind === 'material' ? 'M' : 'C';
+    const type = kind === 'node' ? 'node' : kind === 'element' ? G.elements.types[G.elements.type[i]] : defTitle(kind).toLowerCase();
+    d.innerHTML = `<span class="k">${tag}</span><span>${esc(nameOf([kind, i]))}</span><span class="t">${esc(type)}</span>`;
     if (j === 0) d.classList.add('active');
     d.onmousedown = (ev) => { ev.preventDefault(); pickSearch(j); };
     box.appendChild(d);
@@ -1171,7 +2649,7 @@ function runSearch(q) {
 function pickSearch(j) {
   const h = searchHits[j]; if (!h) return;
   $('search-results').hidden = true;
-  select(h[0], h[1], true);
+  openLink(h[0], h[1]);
 }
 $('search').addEventListener('input', (e) => runSearch(e.target.value));
 $('search').addEventListener('keydown', (e) => {
@@ -1224,10 +2702,12 @@ function openDialog() {
   $('open-path').focus();
 }
 $('btn-open').onclick = openDialog;
-$('open-form').addEventListener('submit', (e) => {
-  if (e.submitter && e.submitter.value === 'open') { e.preventDefault(); doOpen(); }
-});
-$('open-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doOpen(); } });
+if (!LOCAL) {
+  $('open-form').addEventListener('submit', (e) => {
+    if (e.submitter && e.submitter.value === 'open') { e.preventDefault(); doOpen(); }
+  });
+  $('open-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doOpen(); } });
+}
 
 async function doOpen(path) {
   path = path || $('open-path').value.trim();
@@ -1246,22 +2726,23 @@ async function loadModel(path, mode) {
     $('busy').hidden = true;
     $('props-title').textContent = 'Could not open file';
     $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
-    $('status').textContent = 'Open failed: ' + path;
+    status('Open failed: ' + path);
   }
   $('busy').hidden = true;
 }
 
 function showModel(geo) {
   const t0 = performance.now();
-  elemByName = null; sel = null; lastPick = null;
-  clearSelection();
+  elemByName = null; lastPick = null;
   buildScene(geo);
+  clearSelection();
   buildInfo(geo);
   $('file-label').textContent = geo.path.split(/[\\/]/).pop(); $('file-label').title = geo.path;
-  $('open-path').value = geo.path;
+  if (!LOCAL) $('open-path').value = geo.path;
   $('search').disabled = false;
-  $('status').textContent = `${geo.nodes.names.length.toLocaleString()} nodes, ${geo.elements.names.length.toLocaleString()} elements`
-    + ` — drawn in ${(performance.now() - t0).toFixed(0)} ms`;
+  updateViewbar();
+  status(`${geo.nodes.names.length.toLocaleString()} nodes, ${geo.elements.names.length.toLocaleString()} elements`
+    + ` — drawn in ${(performance.now() - t0).toFixed(0)} ms`);
   document.title = 'SeismoView — ' + geo.path.split(/[\\/]/).pop();
 }
 
@@ -1280,7 +2761,7 @@ async function loadLocalFile(file) {
   } catch (e) {
     $('props-title').textContent = 'Could not open file';
     $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
-    $('status').textContent = 'Open failed: ' + file.name;
+    status('Open failed: ' + file.name);
   }
   $('busy').hidden = true;
 }
@@ -1296,29 +2777,99 @@ if (LOCAL) {
   $('drop-hint')?.querySelector('button')?.addEventListener('click', () => $('file-input').click());
 }
 
-// ------------------------------------------------------------------ toolbar & keys
+// ------------------------------------------------------------------ toolbar, panels & keys
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => setView(b.dataset.view);
+for (const b of document.querySelectorAll('#proj-btns button')) b.onclick = () => setProjection(b.dataset.proj);
 for (const b of document.querySelectorAll('#mode-btns button')) b.onclick = () => setMode(b.dataset.mode);
 $('solid-opacity').oninput = (e) => setOpacity(+e.target.value);
 $('color-by').onchange = (e) => { colorBy = e.target.value; applyColors(); };
-$('up-axis').onchange = (e) => { setUp(e.target.value); if (colorBy === 'orient') applyColors(); };
-$('show-nodes').onchange = (e) => {
-  const l = layers.find((x) => x.key === 'nodes');
-  if (l) setLayerVisible(l, e.target.checked);
+$('up-axis').onchange = (e) => setUp(e.target.value);
+$('show-nodes').onchange = (e) => { const l = layerByKey('nodes'); if (l) setLayerVisible(l, e.target.checked); };
+$('sym-through').onchange = (e) => setShowThrough(e.target.checked);
+$('slab-mode').onchange = (e) => setSlabMode(e.target.value);
+$('label-mode').onchange = (e) => { labelMode = e.target.value; labelItems = null; requestRender(); };
+$('btn-prefixes').onclick = openPrefixes;
+$('btn-clear').onclick = () => { inspecting = null; clearSelection(); };
+$('sb-isolate').onclick = isolateSelection;
+$('sb-hide').onclick = hideSelection;
+$('sb-showall').onclick = showAll;
+$('sb-invert').onclick = invertSelection;
+$('sb-zoom').onclick = zoomToSelection;
+$('sb-back').onclick = visBack;
+for (const b of document.querySelectorAll('#range-mode button')) {
+  b.onclick = () => { range.mode = b.dataset.rmode; rangeChanged(false); };
+}
+for (const id of ['range-from', 'range-to']) $(id).onchange = () => {
+  const inp = $(id + '-z'), v = $(id).value;
+  if (v !== '' && v !== 'z') inp.value = fmtNum(+LV.levels[+v].z.toPrecision(7));
+  if (v === '') inp.value = '';
+  if (v === 'z' && inp.value === '') { inp.focus(); return; }
+  readRangeUI();
 };
-$('btn-clear').onclick = clearSelection;
+for (const id of ['range-from-z', 'range-to-z']) $(id).onchange = () => {
+  $(id.slice(0, -2)).value = $(id).value === '' ? '' : 'z';
+  readRangeUI();
+};
+for (const id of ['box-x0', 'box-x1', 'box-y0', 'box-y1']) $(id).onchange = readRangeUI;
+$('btn-box-sel').onclick = boxAroundSelection;
+$('btn-range-clear').onclick = clearRange;
+$('btn-add-level').onclick = addLevel;
+$('btn-redetect').onclick = redetectLevels;
+$('btn-draw-line').onclick = startDrawLine;
+$('slice-t').onchange = () => { if (range.slice) { range.slice.half = sliceHalf(); computeHS(); applyVisibility(); } };
+$('plan-level').onchange = (e) => enterPlan(+e.target.value);
+$('plan-up').onclick = () => special?.kind === 'plan' && enterPlan(special.k + 1);
+$('plan-down').onclick = () => special?.kind === 'plan' && enterPlan(special.k - 1);
+$('vb-exit').onclick = exitSpecial;
+$('sel-by').onchange = buildSelectByValue;
+$('sbv-pattern').addEventListener('keydown', (e) => { if (e.key === 'Enter') runSelectBy('replace'); });
+for (const [id, mode] of [['sel-new', 'replace'], ['sel-add', 'add'], ['sel-remove', 'remove'], ['sel-within', 'within']]) {
+  $(id).onclick = () => runSelectBy(mode);
+}
+$('drawer-close').onclick = closeDrawer;
+$('drawer-filter').oninput = renderDrawer;
+new ResizeObserver(requestRender).observe($('viewport'));
+
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || $('open-dlg')?.open) return;
-  if (e.key === '/') { e.preventDefault(); $('search').focus(); }
-  else if (e.key === 'o' || e.key === 'O') openDialog();
-  else if (e.key === 'f' || e.key === 'F') setView('fit');
-  else if (e.key === 'Escape') clearSelection();
-  else if (e.key === 'e' || e.key === 'E') setMode(viewMode === 'solid' ? 'lines' : 'solid');
-  else if (e.key === 'n' || e.key === 'N') toggleLayer('nodes');
-  else if (e.key === 'p' || e.key === 'P') toggleLayer('pointElems');
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+  if ([...document.querySelectorAll('dialog')].some((d) => d.open)) return;
+  const k = e.key;
+  if (k === '/') { e.preventDefault(); $('search').focus(); return; }
+  if (k === 'Escape') { if (drawing) { stopDrawLine(); status('Section line cancelled.'); } else { inspecting = null; clearSelection(); } return; }
+  if (k === 'PageUp' || k === 'PageDown') {
+    e.preventDefault();
+    if (special?.kind === 'plan') enterPlan(special.k + (k === 'PageUp' ? 1 : -1));
+    else enterPlan(LV.levels.findIndex((l) => !l.base) >= 0 ? LV.levels.findIndex((l) => !l.base) : 0);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (k === 'a' || k === 'A')) {
+    e.preventDefault();
+    if (!G) return;
+    const items = [];
+    for (let i = 0; i < NE; i++) if (elemShown(i)) items.push({ kind: 'element', i });
+    setSelection(items);
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  switch (k.toLowerCase()) {
+    case 'o': openDialog(); break;
+    case 'f': setView('fit'); break;
+    case 'e': setMode(viewMode === 'solid' ? 'lines' : 'solid'); break;
+    case 'n': toggleLayer('nodes'); break;
+    case 'p': toggleLayer('pointElems'); break;
+    case 'i': isolateSelection(); break;
+    case 'h': hideSelection(); break;
+    case 'u': showAll(); break;
+    case 'b': visBack(); break;
+    case 'z': zoomToSelection(); break;
+    case '5': setProjection(proj === 'ortho' ? 'persp' : 'ortho'); break;
+    default:
+  }
 });
 
 // ------------------------------------------------------------------ start
+PROPS_HINT = $('props').innerHTML;
+$('color-by').value = colorBy;
 makeControls();
 requestRender();
 (async () => {
@@ -1332,7 +2883,7 @@ requestRender();
     else if (st.loaded) showModel(await api('/api/geometry'));
     else openDialog();
   } catch (e) {
-    $('status').textContent = e.message;
+    status(e.message);
     $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
   }
 })();
