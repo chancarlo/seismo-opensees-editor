@@ -31,6 +31,8 @@ Done (minimal first version):
   1-node elements (masses) as dots; every layer has a legend toggle. "Extruded" mode draws members with their
   section (one mesh, ray-cast picking; built on first use, S52 in ~0.3 s); colour by element type,
   orientation or section; opacity slider; key `E` toggles the mode.
+- Layer panel group "Points" (first): Nodes (synced with the header checkbox, key `N`) and one-node
+  elements (key `P`). Picking skips point and zero-length symbols whose layer is off.
 
 Performance: S52 (57 MB stream) loads in ~0.5 s; a synthetic 15k-node/25k-element model loads in
 ~0.4 s; the browser builds the scene in ~60 ms (one draw call per layer, screen-space CPU picking).

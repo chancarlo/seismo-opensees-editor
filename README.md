@@ -50,6 +50,8 @@ server (OpenSeesPy scripts are not supported there). `python tools/build_artifac
   equalDOF: lines from the master node), nodal loads (arrows), nodal masses, element releases and rigid end
   offsets are drawn, each with a toggle in the left panel; click one to see its properties. Zero-length
   elements (links, springs) are drawn as ⊠ and one-node elements (masses) as dots.
+- **Points** (top of the same panel): switch nodes (key `N`) and one-node elements such as lumped masses
+  (key `P`) on and off; hidden points cannot be clicked.
 - **Tables** (left panel) show file-level data: for `.spf` the file structure and decoding status of every
   block, project counts, element classes, constraints; for `.py` the script run log, materials, sections,
   transformations and constraints.

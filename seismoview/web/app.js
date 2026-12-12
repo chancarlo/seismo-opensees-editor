@@ -93,7 +93,7 @@ function glyph(kind) {
   return new THREE.CanvasTexture(c);
 }
 const GLYPH = Object.fromEntries(['square', 'triangle', 'diamond', 'ring', 'xbox', 'disc'].map((k) => [k, glyph(k)]));
-const GLYPH_CHAR = { square: '■', triangle: '▲', diamond: '◆', ring: '○', xbox: '⊠', disc: '◉', arrow: '➜', line: '━' };
+const GLYPH_CHAR = { square: '■', triangle: '▲', diamond: '◆', ring: '○', xbox: '⊠', disc: '◉', dot: '●', arrow: '➜', line: '━' };
 
 function pointsObj(pos, color, tex, size) {
   const g = new THREE.BufferGeometry();
@@ -278,6 +278,15 @@ function buildScene(geo) {
     size: 4, sizeAttenuation: false, color: 0xb8c0ca, map: DOT, alphaTest: 0.5, transparent: true }));
   objs.nodes.visible = $('show-nodes').checked;
   scene.add(objs.nodes);
+  // nodes and one-node elements head the layer list, so points can be switched off like any overlay
+  const pts = [{ group: 'Points', label: 'Nodes', color: '#b8c0ca', glyph: 'dot', obj: objs.nodes, pick: null,
+    n: nn, note: '', visible: objs.nodes.visible, key: 'nodes' }];
+  if (pointElems.length) {
+    pts.push({ group: 'Points', label: 'Point elements (one node, e.g. lumped masses)', color: '#d8dde4', glyph: 'dot',
+      obj: objs.pointElems, pick: null, n: pointElems.length, note: 'drawn as ● in their element type colour',
+      visible: true, key: 'pointElems' });
+  }
+  layers.unshift(...pts);
 
   camera.near = radius / 1000; camera.far = radius * 200; camera.updateProjectionMatrix();
   $('up-axis').value = geo.up === 'y' ? 'y' : 'z';
@@ -550,6 +559,18 @@ function buildLayers(geo) {
   }
 }
 
+function setLayerVisible(l, v) {
+  l.visible = v; l.obj.visible = v;
+  if (l.cb) l.cb.checked = v;
+  if (l.key === 'nodes') $('show-nodes').checked = v;
+  requestRender();
+}
+
+function toggleLayer(key) {
+  const l = layers.find((x) => x.key === key);
+  if (l) setLayerVisible(l, !l.visible);
+}
+
 function buildLayerLegend() {
   const box = $('layers'); box.innerHTML = '';
   let group = null;
@@ -560,7 +581,8 @@ function buildLayerLegend() {
     }
     const lab = document.createElement('label');
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = l.visible;
-    cb.onchange = () => { l.visible = cb.checked; l.obj.visible = cb.checked; requestRender(); };
+    l.cb = cb;
+    cb.onchange = () => setLayerVisible(l, cb.checked);
     const sw = document.createElement('span'); sw.className = 'sw glyph'; sw.style.color = l.color;
     sw.textContent = GLYPH_CHAR[l.glyph] || '■';
     const nm = document.createElement('span'); nm.textContent = l.label;
@@ -820,7 +842,8 @@ function pickAll(px, py) {
       if (d < NODE_R) add('node', i, d, S[4 * i + 2], 0);
     }
   }
-  for (const e of pointElems.concat(zeroElems)) {
+  const symElems = (objs.pointElems?.visible ? pointElems : []).concat(objs.zeroElems?.visible ? zeroElems : []);
+  for (const e of symElems) {
     if (!typeVisible[E.type[e]]) continue;
     const n = E.conn[E.offsets[e]];
     if (!S[4 * n + 3]) continue;
@@ -1279,7 +1302,10 @@ for (const b of document.querySelectorAll('#mode-btns button')) b.onclick = () =
 $('solid-opacity').oninput = (e) => setOpacity(+e.target.value);
 $('color-by').onchange = (e) => { colorBy = e.target.value; applyColors(); };
 $('up-axis').onchange = (e) => { setUp(e.target.value); if (colorBy === 'orient') applyColors(); };
-$('show-nodes').onchange = (e) => { if (objs.nodes) { objs.nodes.visible = e.target.checked; requestRender(); } };
+$('show-nodes').onchange = (e) => {
+  const l = layers.find((x) => x.key === 'nodes');
+  if (l) setLayerVisible(l, e.target.checked);
+};
 $('btn-clear').onclick = clearSelection;
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || $('open-dlg')?.open) return;
@@ -1288,6 +1314,8 @@ window.addEventListener('keydown', (e) => {
   else if (e.key === 'f' || e.key === 'F') setView('fit');
   else if (e.key === 'Escape') clearSelection();
   else if (e.key === 'e' || e.key === 'E') setMode(viewMode === 'solid' ? 'lines' : 'solid');
+  else if (e.key === 'n' || e.key === 'N') toggleLayer('nodes');
+  else if (e.key === 'p' || e.key === 'P') toggleLayer('pointElems');
 });
 
 // ------------------------------------------------------------------ start
