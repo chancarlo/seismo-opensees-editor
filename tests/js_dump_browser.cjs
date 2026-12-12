@@ -33,12 +33,13 @@ server.listen(0, '127.0.0.1', async () => {
       const g = m.geo;
       g.nodes.xyz = Array.from(g.nodes.xyz);
       const ids = (s) => s.split(',').filter(Boolean).map(Number);
-      const res = { geo: g, nodes: {}, elements: {}, tables: {}, constraints: {}, loads: {} };
+      const res = { geo: g, nodes: {}, elements: {}, tables: {}, constraints: {}, loads: {}, defs: {} };
       for (const i of ids(nidx)) res.nodes[i] = m.details('node', i);
       for (const i of ids(eidx)) res.elements[i] = m.details('element', i);
       for (const t of g.tables) res.tables[t] = m.table(t);
       for (const i of ids(cidx)) if (i < g.constraints.master.length) res.constraints[i] = m.details('constraint', i);
       for (const i of ids(lidx)) if (i < g.loads.node.length) res.loads[i] = m.details('load', i);
+      res.defs = {}; for (const k of Object.keys(g.defs || {})) { res.defs[k] = {}; const n = g.defs[k].names.length; for (const i of [0, 1, n - 1]) if (i >= 0 && i < n) res.defs[k][i] = m.details(k, i); }
       return JSON.stringify(res);
     }, [path.basename(file), nidx, eidx, cidx, lidx]);
     fs.writeFileSync(out, json);

@@ -10,7 +10,7 @@ import struct
 import zipfile
 from dataclasses import dataclass
 
-from ..model import Model, link, row, section, vec_text
+from ..model import Model, bars_text, def_table, link, row, section, vec_text
 from . import layout as L
 
 STREAM_ENTRY = "SPF_fileStream.spf"
@@ -210,6 +210,7 @@ class SpfFile:
             self.elem_node_names.append(self._elem_nodes(o, self.elem_type[-1]))
         self.block_status[6] = "decoded"
 
+        self._parse_materials()
         self._parse_sections()
         self._parse_classes()
         self._parse_constraints()
@@ -237,6 +238,22 @@ class SpfFile:
                 break
             out.append(s)
         return out
+
+    def _parse_materials(self):
+        self.materials: dict[str, tuple[str, int]] = {}   # name -> (type, offset)
+        b = self.by_num.get(2)
+        if b is None:
+            return
+        n = self.project.get("No_Mats", 0)
+        if b.size != n * L.MATERIAL_SIZE:
+            self.warnings.append(f"materials block is {b.size} bytes, expected {n} x {L.MATERIAL_SIZE}; "
+                                 "materials are shown by name only")
+            self.block_status[2] = "raw (size mismatch)"
+            return
+        for k in range(n):
+            o = b.data + k * L.MATERIAL_SIZE
+            self.materials[L.wstr(self.data, o)] = (L.sstr(self.data, o + 128, 17), o)
+        self.block_status[2] = "decoded"
 
     def _parse_sections(self):
         self.sections: dict[str, tuple[str, int]] = {}   # name -> (type, offset)
@@ -326,6 +343,9 @@ class SpfFile:
         """Direction of the section height of a 2-node element, and a status note."""
         return L.height_direction(self.elem_xyz(o, 0), self.elem_xyz(o, 1),
                                   struct.unpack_from("<3d", self.data, o + 1757), L.wstr(self.data, o + 1309))
+
+    def section_reinf(self, o: int) -> list[tuple[int, int, int]]:
+        return [struct.unpack_from("<3i", self.data, o + 1033 + 12 * k) for k in range(3)]
 
     def class_layout(self, kind: str):
         for k, _cnt, size, lay in L.CLASS_KINDS:
@@ -426,6 +446,8 @@ def load_spf(path: str) -> Model:
                     "from the samples), width across it. Only sections of type "
                     + ", ".join(sorted(L.SECTION_SHAPES)) + " are drawn.")
 
+    _definitions(f, m)
+
     m.info = [
         row("File", path),
         row("Format", f"SeismoStruct .spf, Version {h['Version']} Release {h['Release']} "
@@ -510,6 +532,9 @@ def load_spf(path: str) -> Model:
             keep.insert(3, row("Element type", f"type {etype} not yet identified", "raw",
                                "node count unknown: node slots are taken while they name existing nodes"))
         out = [section("Element", keep)]
+        dl = _def_links(m, i)
+        if dl:
+            out.append(dl)
         cls = f.elem_class[i]
         if cls in f.classes:
             kind, co = f.classes[cls]
@@ -605,10 +630,54 @@ def load_spf(path: str) -> Model:
             rows.append(row(name, f"{typ}  {hh:g} x {bb:g}"))
         return [section(f"Sections ({len(rows)} of {f.project['NoSecs']} decoded)", rows)]
 
+    def def_detail(kind: str, k: int) -> list[dict]:
+        name = m.defs[kind]["names"][k]
+        users = _users(m, kind, k)
+        if kind == "section":
+            typ, so = f.sections[name]
+            rows = L.field_rows(d, so, L.section_fields(typ))
+            for j, r in enumerate(rows):
+                if r["k"].startswith("Material_ID") and r["v"] in mat_index:
+                    rows[j] = link(r["k"], r["v"], "material", mat_index[r["v"]], r["s"])
+            nf = sum(fl.width for fl in L.section_fields(typ))
+            rows.append(row("other bytes", f"{L.SECTION_SIZES[typ] - nf} bytes of the section record are not "
+                            "decoded yet", "raw"))
+            return [section(f"Section {name} ({typ})", rows), users]
+        if kind == "class":
+            ck, co = f.classes[name]
+            size, lay = f.class_layout(ck)
+            rows = L.field_rows(d, co, lay)
+            if ck == "elfrm":
+                sname = L.wstr(d, co + 129)
+                if sname in sec_index:
+                    rows[1] = link(rows[1]["k"], rows[1]["v"], "section", sec_index[sname], rows[1]["s"])
+            return [section(f"Element class {name} ({ck})", rows), users,
+                    section("Undecoded bytes", L.undecoded_rows(d, co, size, lay))]
+        # material
+        if name in f.materials:
+            typ, mo = f.materials[name]
+            rows = L.field_rows(d, mo, L.material_fields(typ))
+            if typ not in L.MATERIAL_PROP_COUNT:
+                rows.append(row("properties", f"the number of properties of material type {typ!r} is not known "
+                                "yet; they are not shown", "raw"))
+            out = [section(f"Material {name} ({typ})", rows)]
+        else:
+            out = [section(f"Material {name}", [row("record", "not found in the materials block", "raw")])]
+        secs = [j for j, ms in enumerate(m.section_materials) if k in ms]
+        out.append(section(f"Used by sections ({len(secs)})",
+                           [link(m.defs["section"]["names"][j], m.defs["section"]["rows"][j][0], "section", j)
+                            for j in secs[:500]]))
+        out.append(users)
+        return out
+
+    sec_index = {n: j for j, n in enumerate(m.defs["section"]["names"])}
+    mat_index = {n: j for j, n in enumerate(m.defs["material"]["names"])}
+
     m.node_detail = node_detail
     m.elem_detail = elem_detail
     m.constraint_detail = constraint_detail
     m.load_detail = load_detail
+    m.def_detail = def_detail
     m.extra_tables = {
         "File structure": blocks_table,
         "Project data": project_table,
@@ -618,3 +687,88 @@ def load_spf(path: str) -> Model:
     }
     m._spf = f  # for tests / diagnostics
     return m
+
+
+def _definitions(f: SpfFile, m: Model):
+    """Sections, element classes and materials for the Definitions tab."""
+    d = f.data
+    mats = def_table("Materials", ["Type", "MeanStrength", "LBStrength", "Properties"])
+    mat_index: dict[str, int] = {}
+
+    def mat(name: str) -> int:
+        if name not in mat_index:
+            mat_index[name] = len(mats["names"])
+            mats["names"].append(name)
+            if name in f.materials:
+                typ, mo = f.materials[name]
+                n = L.MATERIAL_PROP_COUNT.get(typ, 0)
+                mats["rows"].append([typ, struct.unpack_from("<d", d, mo + 955)[0],
+                                     struct.unpack_from("<d", d, mo + 963)[0],
+                                     list(struct.unpack_from(f"<{n}d", d, mo + L.MATERIAL_PROPS_OFF))])
+            else:
+                mats["rows"].append(["(not in the materials block)", "", "", []])
+        return mat_index[name]
+
+    for name in f.materials:
+        mat(name)
+    secs = def_table("Sections", ["Type", "Dimension_ID0 (height)", "Dimension_ID1 (width)", "Dimension_ID2",
+                                  "Longitudinal bars (number x BarDimension)", "Stirrups (bar, spacing)",
+                                  "Materials"])
+    sec_index: dict[str, int] = {}
+    prof_cache = {tuple(sorted(p.items())): j for j, p in enumerate(m.profiles)}
+    for name, (typ, so) in f.sections.items():
+        sec_index[name] = len(secs["names"])
+        secs["names"].append(name)
+        dims = list(struct.unpack_from("<3d", d, so + 913))
+        end = so + L.SECTION_SIZES[typ]
+        stir = [struct.unpack_from("<i", d, end - 456)[0], struct.unpack_from("<d", d, end - 452)[0]]
+        mnames = [L.wstr(d, so + off) for off in (145, 273, 401)]
+        secs["rows"].append([typ, *dims, bars_text(f.section_reinf(so)), stir, ", ".join(x for x in mnames if x)])
+        m.section_materials.append([mat(x) for x in mnames if x])
+        prof = -1
+        if typ in L.SECTION_SHAPES and dims[0] > 0 and dims[1] > 0:
+            prof = m.add_profile({"shape": "rect", "h": dims[0], "b": dims[1], "label": name}, prof_cache)
+        m.section_profile.append(prof)
+    classes = def_table("Element classes", ["Kind", "Section", "Values"])
+    cls_index: dict[str, int] = {}
+    cls_section: list[int] = []
+    for name, (kind, co) in f.classes.items():
+        cls_index[name] = len(classes["names"])
+        classes["names"].append(name)
+        if kind == "elfrm":
+            sname = L.wstr(d, co + 129)
+            vals = list(struct.unpack_from("<5d", d, co + 257))
+            cls_section.append(sec_index.get(sname, -1))
+        else:
+            sname = ""
+            vals = list(struct.unpack_from("<6d", d, co + 128))
+            cls_section.append(-1)
+        classes["rows"].append([kind, sname, vals])
+    m.defs = {"section": secs, "class": classes, "material": mats}
+    m.elem_class = [cls_index.get(c, -1) for c in f.elem_class]
+    m.elem_section = [cls_section[c] if c >= 0 else -1 for c in m.elem_class]
+
+
+def _users(m: Model, kind: str, k: int) -> dict:
+    """Number of elements using a definition."""
+    if kind == "section":
+        n = sum(1 for s in m.elem_section if s == k)
+    elif kind == "class":
+        n = sum(1 for c in m.elem_class if c == k)
+    else:
+        secs = {j for j, ms in enumerate(m.section_materials) if k in ms}
+        n = sum(1 for s in m.elem_section if s in secs)
+    return section("Used by", [row("elements", n)])
+
+
+def _def_links(m: Model, i: int):
+    rows = []
+    if m.elem_class and m.elem_class[i] >= 0:
+        c = m.elem_class[i]
+        rows.append(link("element class", m.defs["class"]["names"][c], "class", c))
+    if m.elem_section and m.elem_section[i] >= 0:
+        sj = m.elem_section[i]
+        rows.append(link("section", m.defs["section"]["names"][sj], "section", sj))
+        for mj in m.section_materials[sj]:
+            rows.append(link("material", m.defs["material"]["names"][mj], "material", mj))
+    return section("Definitions", rows) if rows else None

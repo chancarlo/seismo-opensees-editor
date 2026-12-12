@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 
-from .model import Model, link, row, section, vec_text
+from .model import Model, bars_text, def_table, link, row, section, vec_text
 from .spf import layout as L
 
 
@@ -42,6 +42,7 @@ class XmlProject:
     constraints: list[dict] = field(default_factory=list)
     loads: list[dict] = field(default_factory=list)
     sections: list[dict] = field(default_factory=list)
+    materials: list[dict] = field(default_factory=list)
 
 
 def _open(path: str):
@@ -84,6 +85,8 @@ def parse(path: str) -> XmlProject:
             p.constraints.append(fl)
     sec = root.find("Sections")
     p.sections = [flat(e) for e in sec] if sec is not None else []
+    sec = root.find("Materials")
+    p.materials = [flat(e) for e in sec] if sec is not None else []
     sec = root.find("Point_Loads")
     p.loads = [flat(e) for e in sec] if sec is not None else []
     return p
@@ -120,6 +123,7 @@ def load_ssxml(path: str) -> Model:
     if missing:
         m.warnings.append(f"{missing} element node references do not match any node name")
     _overlays(p, m, idx)
+    _definitions(p, m)
     prog = p.program
     m.info = [
         row("File", path),
@@ -178,6 +182,9 @@ def load_ssxml(path: str) -> Model:
     def elem_detail(i: int):
         e = p.elements[i]
         out = [section("Element", [row(k, v) for k, v in e.items()])]
+        dl = _def_links(m, i)
+        if dl:
+            out.append(dl)
         cls = e.get("Project_Element_class", "")
         if cls in p.classes:
             kind, fl = p.classes[cls]
@@ -211,6 +218,36 @@ def load_ssxml(path: str) -> Model:
     m.constraint_detail = constraint_detail
     m.load_detail = load_detail
 
+    sec_index = {n: j for j, n in enumerate(m.defs["section"]["names"])}
+    mat_index = {n: j for j, n in enumerate(m.defs["material"]["names"])}
+
+    def def_detail(kind: str, k: int):
+        name = m.defs[kind]["names"][k]
+        users = _users(m, kind, k)
+        if kind == "section":
+            x = p.sections[k]
+            rows = []
+            for kk, v in x.items():
+                mk = kk.split("/")[-1]
+                if mk.startswith("Material_ID") and v in mat_index:
+                    rows.append(link(kk, v, "material", mat_index[v]))
+                else:
+                    rows.append(row(kk, v))
+            return [section(f"Section {name} ({x.get('Type', '?')})", rows), users]
+        if kind == "class":
+            ck, fl = p.classes[name]
+            rows = [link(kk, v, "section", sec_index[v]) if kk == "Section" and v in sec_index else row(kk, v)
+                    for kk, v in fl.items()]
+            return [section(f"Element class {name} ({ck})", rows), users]
+        xm = p.materials[k]
+        secs = [j for j, ms in enumerate(m.section_materials) if k in ms]
+        return [section(f"Material {name} ({xm.get('Type', '?')})", [row(kk, v) for kk, v in xm.items()]),
+                section(f"Used by sections ({len(secs)})",
+                        [link(m.defs["section"]["names"][j], m.defs["section"]["rows"][j][0], "section", j)
+                         for j in secs[:500]]),
+                users]
+
+    m.def_detail = def_detail
     m.node_detail = node_detail
     m.elem_detail = elem_detail
     m.extra_tables = {
@@ -224,6 +261,78 @@ def load_ssxml(path: str) -> Model:
 
 
 _DIRS = {v: k for k, v in L.LOAD_DIRECTIONS.items()}
+
+
+def _num_list(x: dict, keys) -> list[float]:
+    return [_f(x, k) for k in keys if k in x]
+
+
+def _definitions(p: XmlProject, m: Model):
+    """Sections, element classes and materials for the Definitions tab (same columns as the .spf reader)."""
+    mats = def_table("Materials", ["Type", "MeanStrength", "LBStrength", "Properties"])
+    mat_index: dict[str, int] = {}
+    for xm in p.materials:
+        mat_index.setdefault(xm.get("Name", ""), len(mats["names"]))
+        mats["names"].append(xm.get("Name", ""))
+        n = int(_f(xm, "Number_of_Material_Properties"))
+        mats["rows"].append([xm.get("Type", ""), _f(xm, "MeanStrength"), _f(xm, "LBStrength"),
+                             _num_list(xm, [f"MaterialProperty{j}" for j in range(n)])])
+    secs = def_table("Sections", ["Type", "Dimension_ID0 (height)", "Dimension_ID1 (width)", "Dimension_ID2",
+                                  "Longitudinal bars (number x BarDimension)", "Stirrups (bar, spacing)",
+                                  "Materials"])
+    sec_index: dict[str, int] = {}
+    prof_cache = {tuple(sorted(pr.items())): j for j, pr in enumerate(m.profiles)}
+    t = "Transverse_Reinforcement/Transverse_Reinf_Pattern0/"
+    for x in p.sections:
+        name = x.get("Name", "")
+        sec_index.setdefault(name, len(secs["names"]))
+        secs["names"].append(name)
+        dims = [_f(x, f"Section_Dimensions/Dimension_ID{j}") for j in range(3)]
+        pats = []
+        j = 0
+        while f"Reinforcement_Patterns/Reinf_Pattern{j}/ReinfPatternType" in x:
+            g = f"Reinforcement_Patterns/Reinf_Pattern{j}/"
+            pats.append((int(_f(x, g + "ReinfPatternType")), int(_f(x, g + "Number_of_Bars")),
+                         int(_f(x, g + "BarDimension"))))
+            j += 1
+        stir = [int(_f(x, t + "Trans_Bar_Dimension")), _f(x, t + "Trans_Bar_Spacing")] \
+            if t + "Trans_Bar_Spacing" in x else []
+        mnames = [x.get(f"Sections_Materials/Material_ID{j}", "") for j in range(3)]
+        secs["rows"].append([x.get("Type", ""), *dims, bars_text(pats), stir, ", ".join(v for v in mnames if v)])
+        m.section_materials.append([mat_index[v] for v in mnames if v in mat_index])
+        prof = -1
+        if x.get("Type") in L.SECTION_SHAPES and dims[0] > 0 and dims[1] > 0:
+            prof = m.add_profile({"shape": "rect", "h": dims[0], "b": dims[1], "label": name}, prof_cache)
+        m.section_profile.append(prof)
+    classes = def_table("Element classes", ["Kind", "Section", "Values"])
+    cls_index: dict[str, int] = {}
+    cls_section: list[int] = []
+    for name, (kind, fl) in p.classes.items():
+        cls_index[name] = len(classes["names"])
+        classes["names"].append(name)
+        if kind == "elfrm":
+            sname = fl.get("Section", "")
+            vals = _num_list(fl, [f"Parameter{j}" for j in range(5)])
+            cls_section.append(sec_index.get(sname, -1))
+        else:
+            sname = ""
+            vals = _num_list(fl, [f"Damping_Parameters/Damping_Parameter_{j}" for j in range(6)]
+                             + [f"masses/Mass_{j}" for j in range(6)])
+            cls_section.append(-1)
+        classes["rows"].append([kind, sname, vals])
+    m.defs = {"section": secs, "class": classes, "material": mats}
+    m.elem_class = [cls_index.get(e.get("Project_Element_class", ""), -1) for e in p.elements]
+    m.elem_section = [cls_section[c] if c >= 0 else -1 for c in m.elem_class]
+
+
+def _users(m: Model, kind: str, k: int) -> dict:
+    from .spf.reader import _users as u
+    return u(m, kind, k)
+
+
+def _def_links(m: Model, i: int):
+    from .spf.reader import _def_links as dl
+    return dl(m, i)
 
 
 def _f(x: dict, k: str) -> float:

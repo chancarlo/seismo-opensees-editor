@@ -47,6 +47,7 @@ def strip(sections):
 
 
 OVERLAY_KEYS = ("dofs", "supports", "constraints", "loads", "masses", "end_offsets", "releases")
+DEF_KEYS = ("defs", "elem_class", "elem_section", "section_materials", "section_profile")
 
 
 def compare(path: Path, tmp_path: Path, nodes: list, elems: list, cons=(0, 1, 5), loads=(0, 1, 5),
@@ -59,7 +60,7 @@ def compare(path: Path, tmp_path: Path, nodes: list, elems: list, cons=(0, 1, 5)
     js = json.loads(out.read_text())
     m = load_model(str(path))
     py = json.loads(json.dumps(m.geometry()))
-    for k in ("nodes", "elements", "ndm", "up") + OVERLAY_KEYS:
+    for k in ("nodes", "elements", "ndm", "up") + OVERLAY_KEYS + DEF_KEYS:
         assert js["geo"][k] == py[k], k
     a, b = js["geo"]["solid"], py["solid"]
     assert (a["elems"], a["prof"], a["profiles"], a["note"]) == (b["elems"], b["prof"], b["profiles"], b["note"])
@@ -68,6 +69,9 @@ def compare(path: Path, tmp_path: Path, nodes: list, elems: list, cons=(0, 1, 5)
         assert strip(d) == strip(m.details("constraint", int(i))), f"constraint {i}"
     for i, d in js["loads"].items():
         assert strip(d) == strip(m.details("load", int(i))), f"load {i}"
+    for kind, items in js["defs"].items():
+        for i, d in items.items():
+            assert strip(d) == strip(m.details(kind, int(i))), f"{kind} {i}"
     assert js["geo"]["warnings"] == py["warnings"]
     assert [r["k"] for r in js["geo"]["info"]] == [r["k"] for r in py["info"]]
     for i in nodes:

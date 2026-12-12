@@ -86,3 +86,18 @@ def test_overlays_supports_constraints_loads_and_shapes():
     g = m.geometry()
     assert g["constraints"]["types"] == ["rigidLink beam"] and g["solid"]["elems"] == sorted(m.solid)
     assert m.details("constraint", 0)[0]["rows"][0]["v"] == "rigidLink('beam', 3, 5)"
+
+
+def test_definitions_sections_materials_transformations():
+    m = load_opensees(str(DATA / "overlays3d.py"))
+    d = m.defs
+    assert d["section"]["names"] == ["1", "2"] and d["section"]["rows"][0][0] == "Fiber"
+    assert d["material"]["names"] == ["1"] and d["material"]["rows"][0][:2] == ["uniaxialMaterial", "Elastic"]
+    assert d["class"]["names"] == ["1", "2"]
+    assert m.section_materials == [[0], [0]]
+    assert m.profiles[m.section_profile[0]]["shape"] == "circle"
+    assert len(m.elem_class) == len(m.elem_names) and len(m.elem_section) == len(m.elem_names)
+    titles = [s["title"] for s in m.details("section", 0)]
+    assert "Patch, layer and fibre calls (1)" in titles and "Used by" in titles
+    links = [r["link"] for s in m.details("element", 0) if s["title"] == "Definitions" for r in s["rows"]]
+    assert ["section", 0] in links and ["class", 0] in links and ["material", 0] in links

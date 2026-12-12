@@ -92,3 +92,47 @@ export function overlayGeo(o) {
 
 export const SOLID_NOTE = (shapes) => 'Extruded shapes: section height along the element\'s orientation direction (rule derived ' +
   'from the samples), width across it. Only sections of type ' + Object.keys(shapes).sort().join(', ') + ' are drawn.';
+
+// ------------------------------------------------------------------ definitions (as model.py / reader.py)
+export const defTable = (title, cols) => ({ title, cols, names: [], rows: [] });
+export const barsText = (pats) => pats.map(([t, n, d]) => `${n}x${d} (type ${t})`).join(', ');
+const drow = (k, v, s = 'ok') => ({ k, v, s });
+const dlink = (k, v, kind, i, s = 'ok') => ({ k, v, s, link: [kind, i] });
+
+// number of elements using a definition (reader.py: _users)
+export function usersSection(D, kind, k) {
+  let n = 0;
+  if (kind === 'section') { for (const s of D.elemSection) if (s === k) n++; }
+  else if (kind === 'class') { for (const c of D.elemClass) if (c === k) n++; }
+  else {
+    const secs = new Set();
+    D.sectionMaterials.forEach((ms, j) => { if (ms.includes(k)) secs.add(j); });
+    for (const s of D.elemSection) if (secs.has(s)) n++;
+  }
+  return { title: 'Used by', rows: [drow('elements', n)] };
+}
+
+// reader.py: _def_links
+export function defLinks(D, i) {
+  const rows = [];
+  if (D.elemClass.length && D.elemClass[i] >= 0) {
+    const c = D.elemClass[i];
+    rows.push(dlink('element class', D.defs.class.names[c], 'class', c));
+  }
+  if (D.elemSection.length && D.elemSection[i] >= 0) {
+    const sj = D.elemSection[i];
+    rows.push(dlink('section', D.defs.section.names[sj], 'section', sj));
+    for (const mj of D.sectionMaterials[sj]) rows.push(dlink('material', D.defs.material.names[mj], 'material', mj));
+  }
+  return rows.length ? { title: 'Definitions', rows } : null;
+}
+
+export function usedBySections(D, k) {
+  const secs = [];
+  D.sectionMaterials.forEach((ms, j) => { if (ms.includes(k)) secs.push(j); });
+  return { title: `Used by sections (${secs.length})`,
+    rows: secs.slice(0, 500).map((j) => dlink(D.defs.section.names[j], D.defs.section.rows[j][0], 'section', j)) };
+}
+
+export const defsGeo = (D) => ({ defs: D.defs, elem_class: D.elemClass, elem_section: D.elemSection,
+  section_materials: D.sectionMaterials, section_profile: D.sectionProfile });

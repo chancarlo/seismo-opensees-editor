@@ -382,6 +382,86 @@ SECTION = [
     F("Dimension_ID1", "f8", 921),
     F("Dimension_ID2", "f8", 929),
 ]
+# Block 2: materials, No_Mats records of MATERIAL_SIZE bytes.  Properties are
+# an f8 array from @145; slots past the material's property count hold
+# uninitialised memory.  The count is not located in the record: it is taken
+# per material type from the XML Number_of_Material_Properties of the samples.
+MATERIAL_SIZE = 1099
+MATERIAL = [
+    F("Name", "wstr", 0, size=128),
+    F("Type", "sstr", 128, size=17),
+    F("MeanStrength", "f8", 955),
+    F("LBStrength", "f8", 963),
+]
+MATERIAL_PROPS_OFF = 145
+MATERIAL_PROP_COUNT = {"stl_mp": 10, "con_ma": 5}
+
+
+def material_fields(typ: str) -> list[F]:
+    n = MATERIAL_PROP_COUNT.get(typ, 0)
+    props = [F(f"MaterialProperty{k}", "f8", MATERIAL_PROPS_OFF + 8 * k) for k in range(n)]
+    return MATERIAL[:2] + props + MATERIAL[2:]
+
+
+# Longitudinal reinforcement: (pattern type, number of bars, bar diameter)
+# int32 triplets from @1033.  Verified on rcrs (S52, 549 sections: types 3/4/1)
+# and rcars (probes: types 8/9/10) with different values.  Every sample has
+# exactly three patterns and the bytes after the third are uninitialised; where
+# the pattern count is stored is not known, so three are always read.
+_REINF_NOTE = "three patterns are read: every sample has three; the pattern count is not located yet"
+SECTION_REINF = [
+    F(f"Reinf_Pattern{k}/{name}", "i4", 1033 + 12 * k + 4 * j,
+      "ok", note=_REINF_NOTE if j == 0 else "")
+    for k in range(3) for j, name in enumerate(("ReinfPatternType", "Number_of_Bars", "BarDimension"))
+]
+# Fields at a fixed distance from the END of the record (the record sizes of
+# rcrs and rcars differ by 72 bytes somewhere in between; these fields sit at
+# the same distance from the end in both).  (name, kind, bytes before the
+# end, status, note).  "inf": every sample has the same value.
+SECTION_TAIL = [
+    ("Transverse_Reinf_Pattern0/TransReinfType", "i4", 468, "inf", ""),
+    ("Transverse_Reinf_Pattern0/NoBars22", "i4", 464, "inf", "NoBars22 and NoBars33 are equal in every sample"),
+    ("Transverse_Reinf_Pattern0/NoBars33", "i4", 460, "inf", "NoBars22 and NoBars33 are equal in every sample"),
+    ("Transverse_Reinf_Pattern0/Trans_Bar_Dimension", "i4", 456, "inf", ""),
+    ("Transverse_Reinf_Pattern0/Trans_Bar_Spacing", "f8", 452, "ok", ""),
+    ("FRP_Thickness", "f8", 209, "inf", ""),
+    ("FRP_Ef", "f8", 201, "inf", "FRP_Ef and FRP_ffu are equal in every sample"),
+    ("FRP_ffu", "f8", 193, "inf", "FRP_Ef and FRP_ffu are equal in every sample"),
+    ("FRP_efu", "f8", 185, "inf", ""),
+    ("FRP_Spacing", "f8", 138, "ok", ""),
+    ("FRP_Width", "f8", 130, "ok", ""),
+    ("FRP_Angle", "f8", 122, "inf", ""),
+    ("FRP_Radius", "f8", 109, "ok", ""),
+    ("Conf_Region_0_Conf_Factor", "f8", 91, "inf", ""),
+    ("Conf_Region_1_Conf_Factor", "f8", 83, "ok", ""),
+    ("ShearCap_2_2", "f8", 24, "ok", ""),
+    ("ShearCap_3_3", "f8", 16, "ok", ""),
+]
+
+
+def section_fields(typ: str) -> list[F]:
+    """All decoded fields of a section record of a known type, in record order."""
+    size = SECTION_SIZES[typ]
+    tail = [F(n, k, size - d, s, note=nt) for n, k, d, s, nt in SECTION_TAIL]
+    return SECTION + SECTION_REINF + tail
+
+
+# XML tag paths of the section fields (for the parity tests and the XML reader)
+SECTION_XML_GROUP = {
+    "Material_": "Sections_Materials/", "Dimension_": "Section_Dimensions/",
+    "Reinf_Pattern": "Reinforcement_Patterns/", "Transverse_": "Transverse_Reinforcement/",
+    "FRP_": "FRP_wrapping/", "Conf_Region": "Confinement_Data/Confinement_Regions/",
+    "ShearCap": "Shear_Capacity/",
+}
+
+
+def section_xml_key(name: str) -> str:
+    for pre, grp in SECTION_XML_GROUP.items():
+        if name.startswith(pre):
+            return grp + name
+    return name
+
+
 # Section types drawn in the extruded view: Dimension_ID0 is the height,
 # measured along the element's section "height direction" (see
 # section_direction in reader.py), Dimension_ID1 the width.

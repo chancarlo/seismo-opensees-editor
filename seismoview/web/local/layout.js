@@ -1446,6 +1446,721 @@ export const L = {
    "width": 8
   }
  ],
+ "SECTION_FIELDS": {
+  "rcrs": [
+   {
+    "name": "Name",
+    "kind": "wstr",
+    "off": 0,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Type",
+    "kind": "sstr",
+    "off": 128,
+    "status": "ok",
+    "width": 17,
+    "size": 17
+   },
+   {
+    "name": "Material_ID0",
+    "kind": "wstr",
+    "off": 145,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Material_ID1",
+    "kind": "wstr",
+    "off": 273,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Material_ID2",
+    "kind": "wstr",
+    "off": 401,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Dimension_ID0",
+    "kind": "f8",
+    "off": 913,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Dimension_ID1",
+    "kind": "f8",
+    "off": 921,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Dimension_ID2",
+    "kind": "f8",
+    "off": 929,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Reinf_Pattern0/ReinfPatternType",
+    "kind": "i4",
+    "off": 1033,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern0/Number_of_Bars",
+    "kind": "i4",
+    "off": 1037,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern0/BarDimension",
+    "kind": "i4",
+    "off": 1041,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern1/ReinfPatternType",
+    "kind": "i4",
+    "off": 1045,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern1/Number_of_Bars",
+    "kind": "i4",
+    "off": 1049,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern1/BarDimension",
+    "kind": "i4",
+    "off": 1053,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern2/ReinfPatternType",
+    "kind": "i4",
+    "off": 1057,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern2/Number_of_Bars",
+    "kind": "i4",
+    "off": 1061,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern2/BarDimension",
+    "kind": "i4",
+    "off": 1065,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/TransReinfType",
+    "kind": "i4",
+    "off": 25313,
+    "status": "inf",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/NoBars22",
+    "kind": "i4",
+    "off": 25317,
+    "status": "inf",
+    "width": 4,
+    "note": "NoBars22 and NoBars33 are equal in every sample"
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/NoBars33",
+    "kind": "i4",
+    "off": 25321,
+    "status": "inf",
+    "width": 4,
+    "note": "NoBars22 and NoBars33 are equal in every sample"
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/Trans_Bar_Dimension",
+    "kind": "i4",
+    "off": 25325,
+    "status": "inf",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/Trans_Bar_Spacing",
+    "kind": "f8",
+    "off": 25329,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Thickness",
+    "kind": "f8",
+    "off": 25572,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Ef",
+    "kind": "f8",
+    "off": 25580,
+    "status": "inf",
+    "width": 8,
+    "note": "FRP_Ef and FRP_ffu are equal in every sample"
+   },
+   {
+    "name": "FRP_ffu",
+    "kind": "f8",
+    "off": 25588,
+    "status": "inf",
+    "width": 8,
+    "note": "FRP_Ef and FRP_ffu are equal in every sample"
+   },
+   {
+    "name": "FRP_efu",
+    "kind": "f8",
+    "off": 25596,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Spacing",
+    "kind": "f8",
+    "off": 25643,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Width",
+    "kind": "f8",
+    "off": 25651,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Angle",
+    "kind": "f8",
+    "off": 25659,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Radius",
+    "kind": "f8",
+    "off": 25672,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Conf_Region_0_Conf_Factor",
+    "kind": "f8",
+    "off": 25690,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "Conf_Region_1_Conf_Factor",
+    "kind": "f8",
+    "off": 25698,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "ShearCap_2_2",
+    "kind": "f8",
+    "off": 25757,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "ShearCap_3_3",
+    "kind": "f8",
+    "off": 25765,
+    "status": "ok",
+    "width": 8
+   }
+  ],
+  "rcars": [
+   {
+    "name": "Name",
+    "kind": "wstr",
+    "off": 0,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Type",
+    "kind": "sstr",
+    "off": 128,
+    "status": "ok",
+    "width": 17,
+    "size": 17
+   },
+   {
+    "name": "Material_ID0",
+    "kind": "wstr",
+    "off": 145,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Material_ID1",
+    "kind": "wstr",
+    "off": 273,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Material_ID2",
+    "kind": "wstr",
+    "off": 401,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Dimension_ID0",
+    "kind": "f8",
+    "off": 913,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Dimension_ID1",
+    "kind": "f8",
+    "off": 921,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Dimension_ID2",
+    "kind": "f8",
+    "off": 929,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Reinf_Pattern0/ReinfPatternType",
+    "kind": "i4",
+    "off": 1033,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern0/Number_of_Bars",
+    "kind": "i4",
+    "off": 1037,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern0/BarDimension",
+    "kind": "i4",
+    "off": 1041,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern1/ReinfPatternType",
+    "kind": "i4",
+    "off": 1045,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern1/Number_of_Bars",
+    "kind": "i4",
+    "off": 1049,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern1/BarDimension",
+    "kind": "i4",
+    "off": 1053,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern2/ReinfPatternType",
+    "kind": "i4",
+    "off": 1057,
+    "status": "ok",
+    "width": 4,
+    "note": "three patterns are read: every sample has three; the pattern count is not located yet"
+   },
+   {
+    "name": "Reinf_Pattern2/Number_of_Bars",
+    "kind": "i4",
+    "off": 1061,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Reinf_Pattern2/BarDimension",
+    "kind": "i4",
+    "off": 1065,
+    "status": "ok",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/TransReinfType",
+    "kind": "i4",
+    "off": 25241,
+    "status": "inf",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/NoBars22",
+    "kind": "i4",
+    "off": 25245,
+    "status": "inf",
+    "width": 4,
+    "note": "NoBars22 and NoBars33 are equal in every sample"
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/NoBars33",
+    "kind": "i4",
+    "off": 25249,
+    "status": "inf",
+    "width": 4,
+    "note": "NoBars22 and NoBars33 are equal in every sample"
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/Trans_Bar_Dimension",
+    "kind": "i4",
+    "off": 25253,
+    "status": "inf",
+    "width": 4
+   },
+   {
+    "name": "Transverse_Reinf_Pattern0/Trans_Bar_Spacing",
+    "kind": "f8",
+    "off": 25257,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Thickness",
+    "kind": "f8",
+    "off": 25500,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Ef",
+    "kind": "f8",
+    "off": 25508,
+    "status": "inf",
+    "width": 8,
+    "note": "FRP_Ef and FRP_ffu are equal in every sample"
+   },
+   {
+    "name": "FRP_ffu",
+    "kind": "f8",
+    "off": 25516,
+    "status": "inf",
+    "width": 8,
+    "note": "FRP_Ef and FRP_ffu are equal in every sample"
+   },
+   {
+    "name": "FRP_efu",
+    "kind": "f8",
+    "off": 25524,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Spacing",
+    "kind": "f8",
+    "off": 25571,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Width",
+    "kind": "f8",
+    "off": 25579,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "FRP_Angle",
+    "kind": "f8",
+    "off": 25587,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "FRP_Radius",
+    "kind": "f8",
+    "off": 25600,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "Conf_Region_0_Conf_Factor",
+    "kind": "f8",
+    "off": 25618,
+    "status": "inf",
+    "width": 8
+   },
+   {
+    "name": "Conf_Region_1_Conf_Factor",
+    "kind": "f8",
+    "off": 25626,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "ShearCap_2_2",
+    "kind": "f8",
+    "off": 25685,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "ShearCap_3_3",
+    "kind": "f8",
+    "off": 25693,
+    "status": "ok",
+    "width": 8
+   }
+  ]
+ },
+ "MATERIAL_SIZE": 1099,
+ "MATERIAL_PROPS_OFF": 145,
+ "MATERIAL_PROP_COUNT": {
+  "stl_mp": 10,
+  "con_ma": 5
+ },
+ "MATERIAL_FIELDS": {
+  "stl_mp": [
+   {
+    "name": "Name",
+    "kind": "wstr",
+    "off": 0,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Type",
+    "kind": "sstr",
+    "off": 128,
+    "status": "ok",
+    "width": 17,
+    "size": 17
+   },
+   {
+    "name": "MaterialProperty0",
+    "kind": "f8",
+    "off": 145,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty1",
+    "kind": "f8",
+    "off": 153,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty2",
+    "kind": "f8",
+    "off": 161,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty3",
+    "kind": "f8",
+    "off": 169,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty4",
+    "kind": "f8",
+    "off": 177,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty5",
+    "kind": "f8",
+    "off": 185,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty6",
+    "kind": "f8",
+    "off": 193,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty7",
+    "kind": "f8",
+    "off": 201,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty8",
+    "kind": "f8",
+    "off": 209,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty9",
+    "kind": "f8",
+    "off": 217,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MeanStrength",
+    "kind": "f8",
+    "off": 955,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "LBStrength",
+    "kind": "f8",
+    "off": 963,
+    "status": "ok",
+    "width": 8
+   }
+  ],
+  "con_ma": [
+   {
+    "name": "Name",
+    "kind": "wstr",
+    "off": 0,
+    "status": "ok",
+    "width": 128,
+    "size": 128
+   },
+   {
+    "name": "Type",
+    "kind": "sstr",
+    "off": 128,
+    "status": "ok",
+    "width": 17,
+    "size": 17
+   },
+   {
+    "name": "MaterialProperty0",
+    "kind": "f8",
+    "off": 145,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty1",
+    "kind": "f8",
+    "off": 153,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty2",
+    "kind": "f8",
+    "off": 161,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty3",
+    "kind": "f8",
+    "off": 169,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MaterialProperty4",
+    "kind": "f8",
+    "off": 177,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "MeanStrength",
+    "kind": "f8",
+    "off": 955,
+    "status": "ok",
+    "width": 8
+   },
+   {
+    "name": "LBStrength",
+    "kind": "f8",
+    "off": 963,
+    "status": "ok",
+    "width": 8
+   }
+  ]
+ },
+ "MATERIAL_BASE": [
+  {
+   "name": "Name",
+   "kind": "wstr",
+   "off": 0,
+   "status": "ok",
+   "width": 128,
+   "size": 128
+  },
+  {
+   "name": "Type",
+   "kind": "sstr",
+   "off": 128,
+   "status": "ok",
+   "width": 17,
+   "size": 17
+  },
+  {
+   "name": "MeanStrength",
+   "kind": "f8",
+   "off": 955,
+   "status": "ok",
+   "width": 8
+  },
+  {
+   "name": "LBStrength",
+   "kind": "f8",
+   "off": 963,
+   "status": "ok",
+   "width": 8
+  }
+ ],
  "SECTION_SHAPES": {
   "rcrs": "rect",
   "rcars": "rect"

@@ -2,7 +2,8 @@
 // The record layout comes from layout.js, generated from the Python layout.
 import { L } from './layout.js';
 import { isZip, listZip, readEntry } from './zip.js';
-import { addProfile, fmtG, heightDirection, newOverlay, overlayGeo, SOLID_NOTE, vecText } from './overlay.js';
+import { addProfile, barsText, defLinks, defsGeo, defTable, fmtG, heightDirection, newOverlay, overlayGeo, SOLID_NOTE,
+  usedBySections, usersSection, vecText } from './overlay.js';
 
 export class SpfError extends Error {}
 const STREAM_ENTRY = 'SPF_fileStream.spf';
@@ -234,7 +235,7 @@ export class SpfFile {
       this.elemNodeNames[i] = this.elemNodes(o, this.elemType[i]);
     }
     this.status[6] = 'decoded';
-    this.parseSections(); this.parseClasses(); this.parseConstraints(); this.parseLoads();
+    this.parseMaterials(); this.parseSections(); this.parseClasses(); this.parseConstraints(); this.parseLoads();
     for (const blk of this.blocks) if (!(blk.num in this.status)) this.status[blk.num] = 'raw (not decoded)';
   }
 
@@ -254,6 +255,27 @@ export class SpfFile {
       out.push(s);
     }
     return out;
+  }
+
+  parseMaterials() {
+    this.materials = new Map();
+    const b = this.byNum[2];
+    if (!b) return;
+    const n = this.project.No_Mats || 0;
+    if (b.size !== n * L.MATERIAL_SIZE) {
+      this.warnings.push(`materials block is ${b.size} bytes, expected ${n} x ${L.MATERIAL_SIZE}; materials are shown by name only`);
+      this.status[2] = 'raw (size mismatch)';
+      return;
+    }
+    for (let k = 0; k < n; k++) {
+      const o = b.data + k * L.MATERIAL_SIZE;
+      this.materials.set(wstr(this.data, o), [sstr(this.data, o + 128, 17), o]);
+    }
+    this.status[2] = 'decoded';
+  }
+
+  sectionReinf(o) {
+    return [0, 1, 2].map((k) => [this.r.i4(o + 1033 + 12 * k), this.r.i4(o + 1037 + 12 * k), this.r.i4(o + 1041 + 12 * k)]);
   }
 
   parseSections() {
@@ -420,6 +442,9 @@ export async function loadSpf(u8, name) {
       'verified yet (all samples have zero offsets), so they are drawn as unverified');
   }
   ov.solidNote = SOLID_NOTE(L.SECTION_SHAPES);
+  const D = definitions(f, ov);
+  const secIndex = new Map(D.defs.section.names.map((n, j) => [n, j]));
+  const matIndex = new Map(D.defs.material.names.map((n, j) => [n, j]));
   const cindex = new Map(consOk.map((o, k) => [o, k]));
   const lindex = new Map(loadsOk.map((o, k) => [o, k]));
 
@@ -492,6 +517,8 @@ export async function loadSpf(u8, name) {
         'node count unknown: node slots are taken while they name existing nodes'));
     }
     const out = [section('Element', keep)];
+    const dl = defLinks(D, i);
+    if (dl) out.push(dl);
     const cls = f.elemClass[i];
     if (f.classes.has(cls)) {
       const [kind, co] = f.classes.get(cls);
@@ -536,6 +563,41 @@ export async function loadSpf(u8, name) {
     return [section('Point load', rows), section('Undecoded bytes', r.undecodedRows(o, L.LOAD_SIZE, L.LOAD))];
   }
 
+  function defDetail(kind, k) {
+    const name = D.defs[kind].names[k];
+    const users = usersSection(D, kind, k);
+    if (kind === 'section') {
+      const [typ, so] = f.sections.get(name);
+      const fields = L.SECTION_FIELDS[typ];
+      const rows = r.fieldRows(so, fields).map((x) => (x.k.startsWith('Material_ID') && matIndex.has(x.v)
+        ? link(x.k, x.v, 'material', matIndex.get(x.v), x.s) : x));
+      const nf = fields.reduce((a, fl) => a + fl.width, 0);
+      rows.push(row('other bytes', `${L.SECTION_SIZES[typ] - nf} bytes of the section record are not decoded yet`, 'raw'));
+      return [section(`Section ${name} (${typ})`, rows), users];
+    }
+    if (kind === 'class') {
+      const [ck, co] = f.classes.get(name);
+      const [size, lay] = f.classLayout(ck);
+      const rows = r.fieldRows(co, lay);
+      if (ck === 'elfrm') {
+        const sname = wstr(d, co + 129);
+        if (secIndex.has(sname)) rows[1] = link(rows[1].k, rows[1].v, 'section', secIndex.get(sname), rows[1].s);
+      }
+      return [section(`Element class ${name} (${ck})`, rows), users, section('Undecoded bytes', r.undecodedRows(co, size, lay))];
+    }
+    let out;
+    if (f.materials.has(name)) {
+      const [typ, mo] = f.materials.get(name);
+      const rows = r.fieldRows(mo, L.MATERIAL_FIELDS[typ] || L.MATERIAL_BASE);
+      if (!(typ in L.MATERIAL_PROP_COUNT)) {
+        rows.push(row('properties', `the number of properties of material type '${typ}' is not known yet; they are not shown`, 'raw'));
+      }
+      out = [section(`Material ${name} (${typ})`, rows)];
+    } else out = [section(`Material ${name}`, [row('record', 'not found in the materials block', 'raw')])];
+    out.push(usedBySections(D, k), users);
+    return out;
+  }
+
   const tables = {
     'File structure': () => [
       section('Stream header', Object.entries(h).map(([k, v]) => row(k, v))),
@@ -577,9 +639,69 @@ export async function loadSpf(u8, name) {
       nodes: { names: f.nodeNames, xyz: f.coords },
       elements: { names: f.elemNames, type: etype, types: typeLabels, offsets, conn },
       ...overlayGeo(ov),
+      ...defsGeo(D),
     },
-    details: (kind, i) => ({ node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind])(i),
+    details: (kind, i) => (kind in D.defs ? defDetail(kind, i)
+      : { node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind](i)),
     table: (t) => tables[t](),
     _file: f, _elemNodes: elemNodes,
   };
+}
+
+// reader.py: _definitions
+function definitions(f, ov) {
+  const r = f.r, d = f.data;
+  const mats = defTable('Materials', ['Type', 'MeanStrength', 'LBStrength', 'Properties']);
+  const matIndex = new Map();
+  const mat = (name) => {
+    if (!matIndex.has(name)) {
+      matIndex.set(name, mats.names.length);
+      mats.names.push(name);
+      if (f.materials.has(name)) {
+        const [typ, mo] = f.materials.get(name);
+        const n = L.MATERIAL_PROP_COUNT[typ] || 0;
+        const props = [];
+        for (let k = 0; k < n; k++) props.push(r.f8(mo + L.MATERIAL_PROPS_OFF + 8 * k));
+        mats.rows.push([typ, r.f8(mo + 955), r.f8(mo + 963), props]);
+      } else mats.rows.push(['(not in the materials block)', '', '', []]);
+    }
+    return matIndex.get(name);
+  };
+  for (const name of f.materials.keys()) mat(name);
+  const secs = defTable('Sections', ['Type', 'Dimension_ID0 (height)', 'Dimension_ID1 (width)', 'Dimension_ID2',
+    'Longitudinal bars (number x BarDimension)', 'Stirrups (bar, spacing)', 'Materials']);
+  const secIndex = new Map();
+  const sectionMaterials = [], sectionProfile = [];
+  for (const [name, [typ, so]] of f.sections) {
+    secIndex.set(name, secs.names.length);
+    secs.names.push(name);
+    const dims = [r.f8(so + 913), r.f8(so + 921), r.f8(so + 929)];
+    const end = so + L.SECTION_SIZES[typ];
+    const stir = [r.i4(end - 456), r.f8(end - 452)];
+    const mnames = [145, 273, 401].map((off) => wstr(d, so + off));
+    secs.rows.push([typ, ...dims, barsText(f.sectionReinf(so)), stir, mnames.filter((x) => x).join(', ')]);
+    sectionMaterials.push(mnames.filter((x) => x).map(mat));
+    let prof = -1;
+    if (typ in L.SECTION_SHAPES && dims[0] > 0 && dims[1] > 0) prof = addProfile(ov, { shape: 'rect', h: dims[0], b: dims[1], label: name });
+    sectionProfile.push(prof);
+  }
+  const classes = defTable('Element classes', ['Kind', 'Section', 'Values']);
+  const clsIndex = new Map(), clsSection = [];
+  for (const [name, [kind, co]] of f.classes) {
+    clsIndex.set(name, classes.names.length);
+    classes.names.push(name);
+    let sname = '', vals = [];
+    if (kind === 'elfrm') {
+      sname = wstr(d, co + 129);
+      for (let k = 0; k < 5; k++) vals.push(r.f8(co + 257 + 8 * k));
+      clsSection.push(secIndex.has(sname) ? secIndex.get(sname) : -1);
+    } else {
+      for (let k = 0; k < 6; k++) vals.push(r.f8(co + 128 + 8 * k));
+      clsSection.push(-1);
+    }
+    classes.rows.push([kind, sname, vals]);
+  }
+  const elemClass = f.elemClass.map((c) => (clsIndex.has(c) ? clsIndex.get(c) : -1));
+  return { defs: { section: secs, class: classes, material: mats }, elemClass,
+    elemSection: elemClass.map((c) => (c >= 0 ? clsSection[c] : -1)), sectionMaterials, sectionProfile };
 }

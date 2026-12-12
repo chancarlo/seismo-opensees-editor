@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from ..model import Model, link, row, section
+from ..model import Model, def_table, link, row, section
 
 
 class OpenSeesError(Exception):
@@ -148,6 +148,7 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
         m.warnings.append("skipped commands: " + ", ".join(f"{k} x{v}" for k, v in sorted(skipped.items())))
 
     src = _overlays(m, nodes, elems, j_nodes, j_elems, j_props, by_tag, per_node, constraints, parts, calls)
+    dsrc = _definitions(m, j_elems, j_props, by_tag, parts)
 
     m.info = [
         row("File", m.path),
@@ -257,6 +258,9 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
         je = j_elems.get(t, {})
         rows += [row(k, v) for k, v in je.items() if k not in ("name", "type", "nodes")]
         out = [section("Element", rows)]
+        dl = _def_links(m, i)
+        if dl:
+            out.append(dl)
         call = by_tag.get("element", {}).get(t)
         if call:
             out.append(section("Definition (recorded call)", [row("element", fmt_call(call[0], call[1]))]))
@@ -328,6 +332,43 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
         return [section("Script run", rows), section("Console output (last 20,000 chars)",
                                                        [row("log", m.log[-20000:] or "(empty)")])]
 
+    def def_detail(kind: str, k: int):
+        cmd, tag, group = dsrc[kind][k]
+        rows = []
+        call = by_tag.get(cmd, {}).get(tag)
+        if call:
+            rows.append(row("defined by", fmt_call(call[0], call[1])))
+        jo = j_props.get(group, {}).get(tag)
+        if jo:
+            rows += [row(kk, vv) for kk, vv in jo.items() if kk not in ("name", "fibers")]
+            if jo.get("fibers"):
+                rows.append(row("fibres (printModel)", len(jo["fibers"])))
+        out = [section(f"{cmd} {tag}", rows)]
+        if kind == "section":
+            pc = parts.get(tag, [])
+            if pc:
+                prow = []
+                for c in pc[:500]:
+                    r = row(c[0], fmt_call(c[0], c[1]))
+                    mj = dsrc["part_mat"].get((tag, id(c)))
+                    if mj is not None:
+                        r["link"] = ["material", mj]
+                    prow.append(r)
+                out.append(section(f"Patch, layer and fibre calls ({len(pc)})", prow))
+            pj = m.section_profile[k]
+            if pj >= 0:
+                pr = m.profiles[pj]
+                out.append(section("Extruded view", [row("derived from", pr["label"])]
+                                   + [row(kk, vv) for kk, vv in pr.items() if kk != "label"]))
+        if kind == "material":
+            secs = [j for j, ms in enumerate(m.section_materials) if k in ms]
+            out.append(section(f"Used by sections ({len(secs)})",
+                               [link(m.defs["section"]["names"][j], m.defs["section"]["rows"][j][0], "section", j)
+                                for j in secs[:500]]))
+        out.append(_users(m, kind, k))
+        return out
+
+    m.def_detail = def_detail
     m.node_detail = node_detail
     m.elem_detail = elem_detail
     m.extra_tables = {
@@ -338,6 +379,73 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
                                         [row(c[0], fmt_call(c[0], c[1])) for c in constraints[:5000]])],
     }
     return m
+
+
+# ---------------------------------------------------------------- definitions
+def _definitions(m, j_elems, j_props, by_tag, parts) -> dict:
+    """Sections, materials and transformations (geomTransf) for the Definitions tab.
+
+    Returns, per kind, the (command, tag, printModel group) of each row, and
+    the material index of each patch/layer/fiber call."""
+    src: dict = {"section": [], "class": [], "material": [], "part_mat": {}}
+    mats = def_table("Materials", ["Command", "Type", "Definition"])
+    mat_index: dict[str, int] = {}
+    for cmd, group in (("uniaxialMaterial", "uniaxialMaterials"), ("nDMaterial", "nDMaterials")):
+        tags = list(by_tag.get(cmd, {}))
+        tags += [t for t in j_props.get(group, {}) if t not in by_tag.get(cmd, {})]
+        for tag in tags:
+            call = by_tag.get(cmd, {}).get(tag)
+            jo = j_props.get(group, {}).get(tag, {})
+            mat_index.setdefault(tag, len(mats["names"]))
+            mats["names"].append(tag)
+            mats["rows"].append([cmd, str(call[1][0]) if call and call[1] else str(jo.get("type", "")),
+                                 fmt_call(call[0], call[1]) if call else ""])
+            src["material"].append((cmd, tag, group))
+    secs = def_table("Sections", ["Type", "Patch/layer/fibre calls", "Definition"])
+    sec_index: dict[str, int] = {}
+    sec_json = j_props.get("sections", {})
+    prof_cache = {tuple(sorted(pr.items())): j for j, pr in enumerate(m.profiles)}
+    tags = list(by_tag.get("section", {})) + [t for t in sec_json if t not in by_tag.get("section", {})]
+    for tag in tags:
+        call = by_tag.get("section", {}).get(tag)
+        jo = sec_json.get(tag, {})
+        sec_index[tag] = len(secs["names"])
+        secs["names"].append(tag)
+        secs["rows"].append([str(call[1][0]) if call and call[1] else str(jo.get("type", "")),
+                             len(parts.get(tag, [])), fmt_call(call[0], call[1]) if call else ""])
+        used = []
+        for c in parts.get(tag, []):
+            a = c[1]
+            mt = a[3] if c[0] == "fiber" and len(a) > 3 else a[1] if len(a) > 1 else None
+            if mt is not None and str(mt) in mat_index:
+                mj = mat_index[str(mt)]
+                src["part_mat"][(tag, id(c))] = mj
+                if mj not in used:
+                    used.append(mj)
+        m.section_materials.append(used)
+        prof = _section_profile(tag, parts, jo or None, m.ndm)
+        m.section_profile.append(m.add_profile(prof, prof_cache) if prof else -1)
+        src["section"].append(("section", tag, "sections"))
+    trs = def_table("Transformations (geomTransf)", ["Type", "Definition"])
+    tr_index: dict[str, int] = {}
+    tj = j_props.get("crdTransformations", {})
+    tags = list(by_tag.get("geomTransf", {})) + [t for t in tj if t not in by_tag.get("geomTransf", {})]
+    for tag in tags:
+        call = by_tag.get("geomTransf", {}).get(tag)
+        tr_index[tag] = len(trs["names"])
+        trs["names"].append(tag)
+        trs["rows"].append([str(call[1][0]) if call and call[1] else str(tj.get(tag, {}).get("type", "")),
+                            fmt_call(call[0], call[1]) if call else ""])
+        src["class"].append(("geomTransf", tag, "crdTransformations"))
+    m.defs = {"section": secs, "class": trs, "material": mats}
+    m.elem_class, m.elem_section = [], []
+    for t in m.elem_names:
+        je = j_elems.get(t, {})
+        tr = je.get("crdTransformation")
+        m.elem_class.append(tr_index.get(str(tr), -1) if tr is not None else -1)
+        ss = je.get("sections")
+        m.elem_section.append(sec_index.get(str(ss[0]), -1) if isinstance(ss, list) and ss else -1)
+    return src
 
 
 # ---------------------------------------------------------------- overlays
@@ -560,3 +668,13 @@ def _overlays(m, nodes, elems, j_nodes, j_elems, j_props, by_tag, per_node, cons
     m.solid_note = ("Extruded shapes from the sections (patch or fibre extent) or an equivalent rectangle from "
                     "A and I; height along local y (from geomTransf), width along local z.")
     return src
+
+
+def _users(m, kind, k):
+    from ..spf.reader import _users as u
+    return u(m, kind, k)
+
+
+def _def_links(m, i):
+    from ..spf.reader import _def_links as dl
+    return dl(m, i)

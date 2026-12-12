@@ -73,10 +73,20 @@ class Model:
     solid_note: str = ""
     dof_labels: list[str] = field(default_factory=lambda: ["x", "y", "z", "rx", "ry", "rz"])
 
+    # ---- definitions (Definitions tab).  defs[kind] for kind in DEF_KINDS:
+    # {"title": .., "cols": [column labels], "names": [..], "rows": [[cell, ..], ..]}
+    # A cell is a string, a number, or a list of numbers.
+    defs: dict[str, dict] = field(default_factory=dict)
+    elem_class: list[int] = field(default_factory=list)     # per element: index in defs["class"], -1 if none
+    elem_section: list[int] = field(default_factory=list)   # per element: index in defs["section"], -1 if none
+    section_materials: list[list[int]] = field(default_factory=list)   # per section: material indexes
+    section_profile: list[int] = field(default_factory=list)  # per section: index in profiles, -1 if none
+
     node_detail: Callable[[int], list[dict]] | None = None
     elem_detail: Callable[[int], list[dict]] | None = None
     constraint_detail: Callable[[int], list[dict]] | None = None
     load_detail: Callable[[int], list[dict]] | None = None
+    def_detail: Callable[[str, int], list[dict]] | None = None   # (kind, index) for kinds in DEF_KINDS
     extra_tables: dict[str, Callable[[], list[dict]]] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ helpers
@@ -146,6 +156,11 @@ class Model:
             "masses": {"node": [x[0] for x in self.masses], "value": [x[1] for x in self.masses]},
             "end_offsets": {"elems": [e for e, _ in eo], "d": [v for _, d in eo for v in d]},
             "releases": {"elems": [e for e, _ in rel], "flags": [f for _, f in rel], "labels": self.release_labels},
+            "defs": self.defs,
+            "elem_class": self.elem_class,
+            "elem_section": self.elem_section,
+            "section_materials": self.section_materials,
+            "section_profile": self.section_profile,
             "solid": {"elems": [e for e, _ in sol], "prof": [p for _, (p, _) in sol],
                       "dir": [v for _, (_, d) in sol for v in d], "profiles": self.profiles,
                       "note": self.solid_note},
@@ -168,6 +183,11 @@ class Model:
             if not 0 <= i < len(self.loads):
                 raise IndexError(i)
             return self.load_detail(i) if self.load_detail else []
+        if kind in DEF_KINDS:
+            names = self.defs.get(kind, {}).get("names", [])
+            if not 0 <= i < len(names):
+                raise IndexError(i)
+            return self.def_detail(kind, i) if self.def_detail else []
         raise ValueError(kind)
 
     def dof_label(self, k: int) -> str:
@@ -180,6 +200,18 @@ class Model:
             cache[key] = len(self.profiles)
             self.profiles.append(prof)
         return cache[key]
+
+
+DEF_KINDS = ("section", "class", "material")
+
+
+def def_table(title: str, cols: list[str]) -> dict:
+    return {"title": title, "cols": cols, "names": [], "rows": []}
+
+
+def bars_text(patterns) -> str:
+    """Longitudinal bars as '4x20 (type 3), 2x16 (type 4)' from (type, number, size) triplets."""
+    return ", ".join(f"{n}x{d} (type {t})" for t, n, d in patterns)
 
 
 def vec_text(v) -> str:

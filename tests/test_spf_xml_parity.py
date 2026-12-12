@@ -238,11 +238,28 @@ def test_sections(pair):
     errors: list = []
     for (name, (typ, o)), xs in zip(spf.sections.items(), x.sections):
         assert name == xs["Name"]
-        check_fields(spf.data, o, L.SECTION, xs,
-                     lambda n: ("Sections_Materials/" + n if n.startswith("Material_") else
-                                "Section_Dimensions/" + n if n.startswith("Dimension_") else n),
-                     f"section {name}", errors)
+        check_fields(spf.data, o, L.section_fields(typ), xs, L.section_xml_key, f"section {name}", errors)
     assert_no_errors(errors, "section")
+
+
+def test_section_fields_all_in_xml(pair):
+    """Every decoded section field has an XML counterpart (so test_sections checks it)."""
+    spf, x = pair
+    for (typ, _o), xs in zip(spf.sections.values(), x.sections):
+        missing = [f.name for f in L.section_fields(typ) if L.section_xml_key(f.name) not in xs]
+        assert not missing, missing
+
+
+def test_materials(pair):
+    spf, x = pair
+    assert spf.block_status.get(2) == "decoded"
+    assert list(spf.materials) == [xm["Name"] for xm in x.materials]
+    errors: list = []
+    for (name, (typ, o)), xm in zip(spf.materials.items(), x.materials):
+        assert typ == xm["Type"]
+        assert L.MATERIAL_PROP_COUNT[typ] == int(xm["Number_of_Material_Properties"])
+        check_fields(spf.data, o, L.material_fields(typ), xm, lambda n: n, f"material {name}", errors)
+    assert_no_errors(errors, "material")
 
 
 def test_section_orientation_matches_xml_orient_point(pair):
@@ -279,3 +296,29 @@ def test_viewer_overlays_same_from_spf_and_xml(pair_paths):
             assert abs(a.profiles[pa][dim] - b.profiles[pb][dim]) <= 1e-3 * max(1, b.profiles[pb][dim]), k
     if not states_differ(SpfFile(str(spf_path)), ssxml.parse(str(xml_path))):
         assert [(n, d, c) for n, d, _, c in a.loads] == [(n, d, c) for n, d, _, c in b.loads]
+
+
+def _close(a, b) -> bool:
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_close(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(a - b) <= 1e-4 * max(1.0, abs(b))
+    return a == b
+
+
+@pytest.mark.parametrize("pair_paths", PAIRS, ids=lambda p: p[0].stem)
+def test_definitions_same_from_spf_and_xml(pair_paths):
+    """Sections, element classes and materials (Definitions tab) agree between .spf and XML."""
+    from seismoview.spf import load_spf
+    spf_path, xml_path = pair_paths
+    a, b = load_spf(str(spf_path)), ssxml.load_ssxml(str(xml_path))
+    for kind in ("section", "class", "material"):
+        da, db = a.defs[kind], b.defs[kind]
+        assert da["cols"] == db["cols"]
+        assert da["names"] == db["names"], kind
+        bad = [n for n, ra, rb in zip(da["names"], da["rows"], db["rows"]) if not _close(ra, rb)]
+        assert not bad, (kind, bad[:5])
+    assert a.elem_class == b.elem_class
+    assert a.elem_section == b.elem_section
+    assert a.section_materials == b.section_materials
+    assert all(min(x, 0) == min(y, 0) for x, y in zip(a.section_profile, b.section_profile))

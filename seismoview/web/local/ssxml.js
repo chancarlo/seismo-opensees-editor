@@ -1,7 +1,8 @@
 // Browser port of seismoview/ssxml.py: SeismoStruct XML export reader.
 
 import { L } from './layout.js';
-import { addProfile, heightDirection, newOverlay, overlayGeo, SOLID_NOTE, vecText } from './overlay.js';
+import { addProfile, barsText, defLinks, defsGeo, defTable, heightDirection, newOverlay, overlayGeo, SOLID_NOTE,
+  usedBySections, usersSection, vecText } from './overlay.js';
 
 const row = (k, v, s = 'ok', n = '') => (n ? { k, v, s, n } : { k, v, s });
 const section = (title, rows) => ({ title, rows });
@@ -46,6 +47,7 @@ export function loadSsxml(text, name) {
   });
   const loads = list('Point_Loads').map(flat);
   const sections = list('Sections').map(flat);
+  const materials = list('Materials').map(flat);
 
   const nodeNames = nodes.map((n) => n.Node_Name || '');
   const xyz = new Float64Array(nodes.length * 3);
@@ -111,6 +113,9 @@ export function loadSsxml(text, name) {
     ov.solid.set(i, [addProfile(ov, { shape: 'rect', h: hh, b: bb, label: sec.Name ?? '' }), hdir]);
   });
   ov.solidNote = SOLID_NOTE(L.SECTION_SHAPES);
+  const D = definitions(sections, classes, materials, elements, ov);
+  const secIndex = new Map(D.defs.section.names.map((n, j) => [n, j]));
+  const matIndex = new Map(D.defs.material.names.map((n, j) => [n, j]));
   const info = [
     row('File', name),
     row('Format', `SeismoStruct XML, Version ${program.Version} Release ${program.Release} Build ${program.Build} (Version_No ${program.Version_No})`),
@@ -154,6 +159,8 @@ export function loadSsxml(text, name) {
   function elemDetail(i) {
     const e = elements[i];
     const out = [section('Element', Object.entries(e).map(([k, v]) => row(k, v)))];
+    const dl = defLinks(D, i);
+    if (dl) out.push(dl);
     const cls = e.Project_Element_class || '';
     if (classes.has(cls)) {
       const [kind, fl] = classes.get(cls);
@@ -186,6 +193,25 @@ export function loadSsxml(text, name) {
     return [section('Point load', Object.entries(l).filter(([kk]) => !kk.startsWith('_'))
       .map(([kk, v]) => (kk === 'Node' ? link(kk, v, 'node', ov.loads[k][0]) : row(kk, v))))];
   }
+  function defDetail(kind, k) {
+    const nm = D.defs[kind].names[k];
+    const users = usersSection(D, kind, k);
+    if (kind === 'section') {
+      const x = sections[k];
+      const rows = Object.entries(x).map(([kk, v]) => (kk.split('/').pop().startsWith('Material_ID') && matIndex.has(v)
+        ? link(kk, v, 'material', matIndex.get(v)) : row(kk, v)));
+      return [section(`Section ${nm} (${x.Type ?? '?'})`, rows), users];
+    }
+    if (kind === 'class') {
+      const [ck, fl] = classes.get(nm);
+      const rows = Object.entries(fl).map(([kk, v]) => (kk === 'Section' && secIndex.has(v) ? link(kk, v, 'section', secIndex.get(v)) : row(kk, v)));
+      return [section(`Element class ${nm} (${ck})`, rows), users];
+    }
+    const xm = materials[k];
+    return [section(`Material ${nm} (${xm.Type ?? '?'})`, Object.entries(xm).map(([kk, v]) => row(kk, v))),
+      usedBySections(D, k), users];
+  }
+
   const tables = {
     'Sections': () => [section(`Sections (${sections.length})`, sections.map((x) => row(x.Name ?? '',
       `${x.Type}  ` + Object.entries(x).filter(([k]) => k.startsWith('Section_Dimensions/')).map(([, v]) => v).join(' x '))))],
@@ -201,8 +227,67 @@ export function loadSsxml(text, name) {
       kind: 'ssxml', path: name, ndm: 3, up: 'z', info, warnings, log: '', tables: Object.keys(tables),
       nodes: { names: nodeNames, xyz }, elements: { names: elemNames, type: etype, types: typeLabels, offsets, conn },
       ...overlayGeo(ov),
+      ...defsGeo(D),
     },
-    details: (kind, i) => ({ node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind])(i),
+    details: (kind, i) => (kind in D.defs ? defDetail(kind, i)
+      : { node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind](i)),
     table: (t) => tables[t](),
   };
+}
+
+// ssxml.py: _definitions
+function definitions(sections, classes, materials, elements, ov) {
+  const numList = (x, keys) => keys.filter((k) => k in x).map((k) => num(x, k));
+  const mats = defTable('Materials', ['Type', 'MeanStrength', 'LBStrength', 'Properties']);
+  const matIndex = new Map();
+  for (const xm of materials) {
+    if (!matIndex.has(xm.Name ?? '')) matIndex.set(xm.Name ?? '', mats.names.length);
+    mats.names.push(xm.Name ?? '');
+    const n = Math.trunc(num(xm, 'Number_of_Material_Properties'));
+    mats.rows.push([xm.Type ?? '', num(xm, 'MeanStrength'), num(xm, 'LBStrength'),
+      numList(xm, Array.from({ length: n }, (_, j) => `MaterialProperty${j}`))]);
+  }
+  const secs = defTable('Sections', ['Type', 'Dimension_ID0 (height)', 'Dimension_ID1 (width)', 'Dimension_ID2',
+    'Longitudinal bars (number x BarDimension)', 'Stirrups (bar, spacing)', 'Materials']);
+  const secIndex = new Map();
+  const sectionMaterials = [], sectionProfile = [];
+  const t = 'Transverse_Reinforcement/Transverse_Reinf_Pattern0/';
+  for (const x of sections) {
+    const nm = x.Name ?? '';
+    if (!secIndex.has(nm)) secIndex.set(nm, secs.names.length);
+    secs.names.push(nm);
+    const dims = [0, 1, 2].map((j) => num(x, `Section_Dimensions/Dimension_ID${j}`));
+    const pats = [];
+    for (let j = 0; `Reinforcement_Patterns/Reinf_Pattern${j}/ReinfPatternType` in x; j++) {
+      const g = `Reinforcement_Patterns/Reinf_Pattern${j}/`;
+      pats.push([Math.trunc(num(x, g + 'ReinfPatternType')), Math.trunc(num(x, g + 'Number_of_Bars')), Math.trunc(num(x, g + 'BarDimension'))]);
+    }
+    const stir = (t + 'Trans_Bar_Spacing') in x ? [Math.trunc(num(x, t + 'Trans_Bar_Dimension')), num(x, t + 'Trans_Bar_Spacing')] : [];
+    const mnames = [0, 1, 2].map((j) => x[`Sections_Materials/Material_ID${j}`] ?? '');
+    secs.rows.push([x.Type ?? '', ...dims, barsText(pats), stir, mnames.filter((v) => v).join(', ')]);
+    sectionMaterials.push(mnames.filter((v) => matIndex.has(v)).map((v) => matIndex.get(v)));
+    let prof = -1;
+    if ((x.Type ?? '') in L.SECTION_SHAPES && dims[0] > 0 && dims[1] > 0) prof = addProfile(ov, { shape: 'rect', h: dims[0], b: dims[1], label: nm });
+    sectionProfile.push(prof);
+  }
+  const cls = defTable('Element classes', ['Kind', 'Section', 'Values']);
+  const clsIndex = new Map(), clsSection = [];
+  for (const [nm, [kind, fl]] of classes) {
+    clsIndex.set(nm, cls.names.length);
+    cls.names.push(nm);
+    let sname = '', vals;
+    if (kind === 'elfrm') {
+      sname = fl.Section ?? '';
+      vals = numList(fl, [0, 1, 2, 3, 4].map((j) => `Parameter${j}`));
+      clsSection.push(secIndex.has(sname) ? secIndex.get(sname) : -1);
+    } else {
+      vals = numList(fl, [0, 1, 2, 3, 4, 5].map((j) => `Damping_Parameters/Damping_Parameter_${j}`)
+        .concat([0, 1, 2, 3, 4, 5].map((j) => `masses/Mass_${j}`)));
+      clsSection.push(-1);
+    }
+    cls.rows.push([kind, sname, vals]);
+  }
+  const elemClass = elements.map((e) => (clsIndex.has(e.Project_Element_class ?? '') ? clsIndex.get(e.Project_Element_class ?? '') : -1));
+  return { defs: { section: secs, class: cls, material: mats }, elemClass,
+    elemSection: elemClass.map((c) => (c >= 0 ? clsSection[c] : -1)), sectionMaterials, sectionProfile };
 }
