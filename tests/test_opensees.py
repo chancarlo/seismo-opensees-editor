@@ -1,0 +1,63 @@
+import os
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("openseespy.opensees")
+
+from seismoview.opensees.runner import load_opensees  # noqa: E402
+
+DATA = Path(__file__).parent / "data" / "opensees"
+
+
+def test_stop_mode_reads_model_before_first_analysis():
+    m = load_opensees(str(DATA / "frame3d.py"), mode="stop")
+    assert len(m.node_names) == 10 and len(m.elem_names) == 11
+    assert "300" not in m.node_names            # defined after analyze()
+    assert set(m.elem_types) == {"ForceBeamColumn3d", "ElasticBeam3d", "Truss", "ShellMITC4", "ZeroLength"}
+    assert m.elem_nodes[m.elem_names.index("31")] == [m.node_names.index(t) for t in ("11", "12", "14", "13")]
+    assert any("stopped at the first analysis command (analyze)" in w for w in m.warnings)
+
+
+def test_skip_mode_runs_to_end():
+    m = load_opensees(str(DATA / "frame3d.py"), mode="skip")
+    assert "300" in m.node_names and "51" in m.elem_names
+
+
+def test_geomtransf_vector_is_kept():
+    m = load_opensees(str(DATA / "frame3d.py"))
+    secs = m.details("element", m.elem_names.index("11"))
+    gt = [s for s in secs if s["title"] == "geomTransf 2"][0]
+    assert gt["rows"][0]["v"] == "geomTransf('Linear', 2, 0.0, 0.0, 1.0)"
+
+
+def test_recorder_not_created():
+    load_opensees(str(DATA / "frame3d.py"), mode="skip")
+    assert not (DATA / "SHOULD_NOT_EXIST.out").exists()
+
+
+def test_2d_star_import_helper_module_and_relative_file():
+    m = load_opensees(str(DATA / "portal2d.py"))
+    assert m.ndm == 2 and m.up == "y"
+    assert len(m.node_names) == 4 and m.elem_types == ["ElasticBeam2d"] * 3
+    assert m.coords[6:9] == [0.0, 3.5, 0.0]
+    assert any("eigen" in w for w in m.warnings)
+
+
+def test_timeout_keeps_partial_model(tmp_path):
+    script = tmp_path / "loop.py"
+    script.write_text("import openseespy.opensees as ops\nops.wipe()\nops.model('basic','-ndm',2,'-ndf',3)\n"
+                      "ops.node(1,0,0)\nops.node(2,1,0)\nwhile True:\n    pass\n")
+    m = load_opensees(str(script), timeout=2)
+    assert m.node_names == ["1", "2"]
+    assert any("time limit" in w for w in m.warnings)
+
+
+def test_script_error_keeps_partial_model(tmp_path):
+    script = tmp_path / "err.py"
+    script.write_text("import openseespy.opensees as ops\nops.wipe()\nops.model('basic','-ndm',3,'-ndf',6)\n"
+                      "ops.node(1,0,0,0)\nraise ValueError('boom')\n")
+    m = load_opensees(str(script))
+    assert m.node_names == ["1"]
+    assert any("boom" in w for w in m.warnings)
+    assert os.listdir(tmp_path) == ["err.py"]

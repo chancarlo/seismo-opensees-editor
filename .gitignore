@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+# Private model files used for .spf/.xml parity tests: never commit
+tests/data/pairs/

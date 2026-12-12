@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SeismoView</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/" } }
+</script>
+</head>
+<body>
+<header id="bar">
+  <span class="brand">SeismoView</span>
+  <button id="btn-open" title="Open a model file (O)">Open…</button>
+  <span id="file-label" class="file-label">no model loaded</span>
+  <div class="search">
+    <input id="search" type="search" placeholder="Search node or element name  ( / )" autocomplete="off" spellcheck="false" disabled>
+    <div id="search-results" class="search-results" hidden></div>
+  </div>
+  <div class="views">
+    <button data-view="fit" title="Fit model (F)">Fit</button>
+    <button data-view="iso" title="Isometric view">Iso</button>
+    <button data-view="top" title="Top view">Top</button>
+    <button data-view="front" title="Front view">Front</button>
+    <button data-view="side" title="Side view">Side</button>
+  </div>
+  <label class="opt" title="Vertical axis of the model">Up
+    <select id="up-axis"><option value="z">Z</option><option value="y">Y</option></select>
+  </label>
+  <label class="opt"><input type="checkbox" id="show-nodes" checked> Nodes</label>
+</header>
+
+<main>
+  <aside id="left">
+    <section>
+      <h2>Model</h2>
+      <table id="info" class="kv"></table>
+      <div id="warnings"></div>
+    </section>
+    <section>
+      <h2>Element types</h2>
+      <div id="legend" class="legend"></div>
+    </section>
+    <section>
+      <h2>Tables</h2>
+      <div id="tables" class="tables"></div>
+    </section>
+  </aside>
+
+  <div id="viewport">
+    <canvas id="canvas"></canvas>
+    <div id="hover" class="hover" hidden></div>
+    <div id="status" class="status">Open a .spf, .xml or .py model to start.</div>
+  </div>
+
+  <aside id="right">
+    <div class="right-head">
+      <h2 id="props-title">Properties</h2>
+      <button id="btn-clear" title="Clear selection (Esc)" hidden>Clear</button>
+    </div>
+    <div id="props" class="props">
+      <p class="hint">Click a node or element in the view, or search by name.<br>
+      Repeated clicks on the same spot cycle through overlapping items.</p>
+      <p class="hint legend-status"><span class="badge inf">unverified</span> value read at a position inferred from
+      the file layout but not yet confirmed against an XML export.<br>
+      <span class="badge raw">raw</span> bytes not decoded yet.</p>
+    </div>
+  </aside>
+</main>
+
+<dialog id="open-dlg">
+  <form method="dialog" id="open-form">
+    <h2>Open model</h2>
+    <div class="row">
+      <input id="open-path" type="text" placeholder="Full path to .spf, .xml or .py file" spellcheck="false">
+      <button id="open-go" value="open" class="primary">Open</button>
+    </div>
+    <div class="row small">
+      <label>OpenSeesPy scripts:
+        <select id="open-mode">
+          <option value="stop">stop at first analysis command</option>
+          <option value="skip">skip analysis commands, run to the end</option>
+        </select>
+      </label>
+    </div>
+    <div id="browser" class="browser"></div>
+    <div class="row right"><button value="cancel" formnovalidate>Cancel</button></div>
+  </form>
+</dialog>
+
+<div id="busy" class="busy" hidden><div class="busy-box"><div class="spinner"></div><div id="busy-text">Loading…</div></div></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

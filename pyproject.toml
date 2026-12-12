@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seismoview"
+version = "0.1.0"
+description = "Read-only local 3D viewer for SeismoStruct (.spf, .xml) and OpenSeesPy (.py) models"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+opensees = ["openseespy"]
+dev = ["pytest", "numpy"]
+
+[project.scripts]
+seismoview = "seismoview.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["seismoview*"]
+
+[tool.setuptools.package-data]
+seismoview = ["web/*", "web/vendor/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

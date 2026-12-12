@@ -1,0 +1,358 @@
+"""Record layouts of the SeismoStruct .spf binary stream (format Version_No 102).
+
+Everything here was found by matching the binary against an XML export of the
+same model (see NOTES.md and tools/spf_automap.py).  Each field carries a
+status:
+
+* ``ok``  - position verified: the XML value matched at exactly this offset
+            for every record, with values that vary (or are distinctive).
+* ``inf`` - position inferred from the layout (neighbouring verified fields,
+            field order in the XML), but every record in the sample had the
+            same value, so it is not proven.  Shown with its raw bytes.
+
+Byte ranges not covered by any field are reported as raw hex by
+``undecoded_rows``.  String fields are fixed-width UTF-16LE buffers terminated
+by a NUL character; bytes after the terminator are uninitialised memory
+(stale pointers, even copies of block markers) and must be ignored.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass
+
+from ..model import row
+
+_f8 = struct.Struct("<d")
+_i4 = struct.Struct("<i")
+
+
+@dataclass(frozen=True)
+class F:
+    name: str
+    kind: str            # wstr | sstr | f8 | i4 | u1 | bool | enum
+    off: int
+    status: str = "ok"
+    size: int = 0        # for wstr/sstr: field width in bytes
+    enum: dict | None = None
+    note: str = ""
+
+    @property
+    def width(self) -> int:
+        if self.kind in ("wstr", "sstr"):
+            return self.size
+        return {"f8": 8, "i4": 4, "u1": 1, "bool": 1, "enum": 1}[self.kind]
+
+
+def wstr(data: bytes, off: int, width: int = 128) -> str:
+    """NUL-terminated UTF-16LE string in a fixed-width field."""
+    end = off + width
+    i = data.find(b"\x00\x00", off, end)
+    while i != -1 and (i - off) % 2:
+        i = data.find(b"\x00\x00", i + 1, end)
+    if i == -1:
+        i = end
+    return data[off:i].decode("utf-16le", errors="replace")
+
+
+def sstr(data: bytes, off: int, width: int) -> str:
+    """Delphi ShortString: length byte followed by single-byte characters."""
+    n = min(data[off], width - 1)
+    return data[off + 1: off + 1 + n].decode("latin-1")
+
+
+def decode(data: bytes, base: int, f: F):
+    o = base + f.off
+    k = f.kind
+    if k == "wstr":
+        return wstr(data, o, f.size)
+    if k == "sstr":
+        return sstr(data, o, f.size)
+    if k == "f8":
+        return _f8.unpack_from(data, o)[0]
+    if k == "i4":
+        return _i4.unpack_from(data, o)[0]
+    if k == "u1":
+        return data[o]
+    if k == "bool":
+        b = data[o]
+        return {0: False, 1: True}.get(b, b)
+    if k == "enum":
+        b = data[o]
+        return f.enum.get(b, b) if f.enum else b
+    raise ValueError(k)
+
+
+def raw_hex(data: bytes, start: int, end: int, limit: int = 96) -> str:
+    chunk = data[start:end]
+    if chunk and not any(chunk):
+        return f"00 x {len(chunk)} (all zero)"
+    h = chunk[:limit].hex(" ")
+    if len(chunk) > limit:
+        h += f" ... ({len(chunk)} bytes)"
+    return h
+
+
+def field_rows(data: bytes, base: int, fields: list[F], prefix: str = "") -> list[dict]:
+    rows = []
+    for f in fields:
+        v = decode(data, base + 0, f)
+        if f.kind == "enum" and isinstance(v, int):
+            # value not in the verified enum table: show the raw number
+            rows.append(row(prefix + f.name, v, "raw",
+                            f"@{f.off} u1, value not yet mapped (known: {f.enum})"))
+            continue
+        if f.status == "ok":
+            rows.append(row(prefix + f.name, v, "ok", f.note))
+        else:
+            raw = data[base + f.off: base + f.off + (f.width if f.kind not in ("wstr", "sstr") else 2)]
+            note = f"@{f.off} {f.kind}, position inferred, not yet verified; raw {raw.hex(' ')}"
+            if f.note:
+                note += "; " + f.note
+            rows.append(row(prefix + f.name, v, "inf", note))
+    return rows
+
+
+def undecoded_rows(data: bytes, base: int, size: int, fields: list[F]) -> list[dict]:
+    covered = bytearray(size)
+    for f in fields:
+        for i in range(f.off, min(size, f.off + f.width)):
+            covered[i] = 1
+    rows = []
+    i = 0
+    while i < size:
+        if covered[i]:
+            i += 1
+            continue
+        j = i
+        while j < size and not covered[j]:
+            j += 1
+        rows.append(row(f"bytes @{i}..{j - 1}", raw_hex(data, base + i, base + j), "raw"))
+        i = j
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Stream header (offset 0, 144 bytes)
+HEADER_SIZE = 144
+HEADER = [
+    F("Program_ID", "wstr", 0, size=64),
+    F("Version", "i4", 64),
+    F("Release", "i4", 68),
+    F("Build", "i4", 72),
+    F("Version_No", "i4", 76),
+    F("VerifyProgramID", "wstr", 80, size=64),
+]
+
+MAGIC = "/&SeismoStruct file&/"
+MARKER = b"\x08Section:"         # ShortString "Section:" (length byte 8)
+BLOCK_HEADER = 13                # marker (9 bytes) + int32 block number
+
+# Version_No values whose layout is described in this module.
+KNOWN_FORMATS = {
+    102: "SeismoStruct 2027 (Version 2027, Release 1, Build 2)",
+}
+
+BLOCK_NAMES = {
+    0: "project data (counts)", 1: "units", 2: "materials", 3: "sections",
+    4: "element classes", 5: "nodes", 6: "elements", 7: "constraints",
+    8: "curves", 9: "stages", 10: "point loads",
+}
+
+# --------------------------------------------------------------------------
+# Block 0: project data, offsets relative to the block data start.
+# Values matched the XML <Project_Data>; ambiguous positions (equal values)
+# were resolved by XML field order and are marked inf.
+PROJECT = [
+    F("Analysis_Type", "i4", 0, "inf", note="value 1 also at @20 and @216"),
+    F("No_Mats", "i4", 4),
+    F("NoSecs", "i4", 8),
+    F("No_of_linLink_Classes", "i4", 40),
+    F("No_of_elfrm_Classes", "i4", 48),
+    F("No_of_lmass_Classes", "i4", 168),
+    F("NoNodes", "i4", 200),
+    F("NoElems", "i4", 204),
+    F("NoConstr", "i4", 208),
+    F("NoCrv", "i4", 212),
+    F("NoStg", "i4", 216, "inf"),
+    F("NoLod", "i4", 220),
+]
+
+# Block 1: units, six Delphi string[32] (length byte + 32 chars = 33 bytes).
+UNITS = [
+    F("Length_Unit", "sstr", 0, size=33),
+    F("Force_Unit", "sstr", 33, size=33),
+    F("Mass_Unit", "sstr", 66, size=33),
+    F("Acceleration_Unit", "sstr", 99, size=33),
+    F("Stress_Unit", "sstr", 132, size=33),
+    F("Weight_Unit", "sstr", 165, size=33),
+    F("UnitsType_Reinf", "i4", 198, "inf"),
+]
+
+# --------------------------------------------------------------------------
+# Block 5: nodes, 170 bytes per record, NoNodes records, no count field.
+NODE_SIZE = 170
+NODE = [
+    F("Node_Name", "wstr", 0, size=128),
+    F("X_Coord", "f8", 128),
+    F("Y_Coord", "f8", 136),
+    F("Z_Coord", "f8", 144),
+    F("Is_Structural_Node", "bool", 152, "inf"),
+    F("Fixed_Dir_0 (x)", "bool", 153, "inf", note="dir 0 and 1 always equal in sample"),
+    F("Fixed_Dir_1 (y)", "bool", 154, "inf", note="dir 0 and 1 always equal in sample"),
+    F("Fixed_Dir_2 (z)", "bool", 155),
+    F("Fixed_Dir_3 (rx)", "bool", 156, "inf", note="dir 3 and 4 always equal in sample"),
+    F("Fixed_Dir_4 (ry)", "bool", 157, "inf", note="dir 3 and 4 always equal in sample"),
+    F("Fixed_Dir_5 (rz)", "bool", 158),
+    F("Output", "bool", 160),
+    F("Loaded_in_Tsunami", "bool", 161, "inf"),
+    F("Tsunami_Weighting_Factor", "f8", 162, "inf"),
+]
+
+# --------------------------------------------------------------------------
+# Block 6: elements, 1976 bytes per record, NoElems records.
+ELEM_SIZE = 1976
+ELEM_NODE_SLOTS = 8
+ELEM_NODE_OFF = 285          # 8 node-name slots of 128 bytes
+ELEM_XYZ_OFF = 1565          # 8 coordinate triples (f8 x3)
+ELEM_TYPES = {4: "elfrm", 8: "lmass", 20: "linLink"}   # verified via class membership
+ELEM_NODE_COUNT = {4: 2, 8: 1, 20: 2}                  # verified against the XML node lists
+# Node slots beyond an element's node count are NOT cleared: they contain
+# uninitialised memory, so they cannot be used to find the node count.
+
+ELEM = [
+    F("Project_Element_name", "wstr", 0, size=128),
+    F("Project_Element_class", "wstr", 128, size=128),
+    F("Project_Element_type", "i4", 256),
+    F("class index (within its class type)", "i4", 260, "inf",
+      note="equals the class's position in its class list for elfrm and linLink; repeated at @280"),
+    F("(copy of @260)", "i4", 280, "inf"),
+]
+for _k in range(ELEM_NODE_SLOTS):
+    ELEM.append(F(f"Project_Element_node{_k + 1}", "wstr", ELEM_NODE_OFF + 128 * _k,
+                  "ok" if _k < 2 else "inf", size=128))
+ELEM += [
+    F("Project_Element_node1_orient", "wstr", 1309, size=128),
+    F("Project_Element_node2_orient", "wstr", 1437, size=128),
+]
+for _k in range(ELEM_NODE_SLOTS):
+    for _j, _a in enumerate("XYZ"):
+        ELEM.append(F(f"Project_Element_{_a}{_k + 1}", "f8", ELEM_XYZ_OFF + 24 * _k + 8 * _j,
+                      "ok" if _k < 2 else "inf"))
+ELEM += [
+    F("Project_Element_X1_orient", "f8", 1757),
+    F("Project_Element_Y1_orient", "f8", 1765),
+    F("Project_Element_Z1_orient", "f8", 1773),
+    F("Project_Element_X2_orient", "f8", 1781),
+    F("Project_Element_Y2_orient", "f8", 1789),
+    F("Project_Element_Z2_orient", "f8", 1797),
+]
+for _k, _n in enumerate(["OffsetX1", "OffsetY1", "OffsetZ1", "OffsetX2", "OffsetY2", "OffsetZ2"]):
+    ELEM.append(F(f"Project_Element_{_n}", "f8", 1805 + 8 * _k, "inf",
+                  note="all offsets are 0 in the sample"))
+for _k in range(6):
+    ELEM.append(F(f"Release_{_k}", "bool", 1853 + _k, "ok" if _k in (1, 3) else "inf"))
+ELEM += [
+    F("Project_Element_Activation", "f8", 1859),
+    F("Project_Element_Deactivation", "f8", 1867),
+    F("Project_Element_OutPut", "bool", 1875),
+    F("Project_Element_OutPutStrs", "bool", 1876, "inf"),
+    F("Project_Element_IsPrimary", "bool", 1877, "inf"),
+    F("Project_Element_Detailing", "bool", 1878, "inf"),
+    F("Project_Element_Brittle", "bool", 1879, "inf"),
+    F("Project_Element_Smooth", "bool", 1880, "inf"),
+    F("Project_Element_Accessible", "bool", 1881, "inf"),
+    F("Project_Element_Lap_Type", "i4", 1882),
+    F("Project_Element_Lap_Length_Index", "i4", 1886, "inf"),
+    F("Project_Element_Lap_Length", "f8", 1890),
+    F("Project_Element_Xcor100Long", "f8", 1898, "inf"),
+    F("Project_Element_Xcor100Trans", "f8", 1906, "inf"),
+]
+
+# --------------------------------------------------------------------------
+# Block 4: element classes.  Records of each class type follow each other;
+# observed order: elfrm, linLink, lmass.  Other class types: layout unknown.
+DAMPING_TYPES = {3: "No_Damping"}
+
+
+def _damping(off: int) -> list[F]:
+    return [
+        F("Type_of_Damping", "enum", off, enum=DAMPING_TYPES),
+        F("Mass_Parameter", "f8", off + 1, "inf"),
+        F("Stiffness_Parameter", "f8", off + 9, "inf"),
+        F("Period_1", "f8", off + 17, "inf"),
+        F("Damping_Ratio_1", "f8", off + 25, "inf"),
+        F("Period_2", "f8", off + 33, "inf"),
+        F("Damping_Ratio_2", "f8", off + 41, "inf"),
+        F("Is_Tangent_Stiffness", "bool", off + 49, "inf"),
+    ]
+
+
+ELFRM_SIZE = 355
+ELFRM = [
+    F("Element_name", "wstr", 0, size=128),
+    F("Section", "wstr", 129, size=128),
+    F("Parameter0", "f8", 257),
+    F("Parameter1", "f8", 265),
+    F("Parameter2", "f8", 273),
+    F("Parameter3", "f8", 281),
+    F("Parameter4", "f8", 289, "inf"),
+] + _damping(297) + [
+    F("Element_Mass", "f8", 347, "inf"),
+]
+# Period_1/Period_2 = -1.0 matched exactly at @314/@330 for elfrm; mark verified.
+ELFRM = [F(f.name, f.kind, f.off, "ok", f.size, f.enum, f.note)
+         if f.name in ("Period_1", "Period_2") else f for f in ELFRM]
+
+LINLINK_SIZE = 226
+LINLINK = [F("Element_name", "wstr", 0, size=128)] + [
+    F(f"Damping_Parameter_{k}", "f8", 128 + 8 * k, "ok" if k >= 2 else "inf",
+      note="(XML tag name; parameters 0 and 1 always equal in sample)" if k < 2 else "(XML tag name)")
+    for k in range(6)
+] + _damping(176)
+
+LMASS_SIZE = 226
+LMASS = [F("Element_name", "wstr", 0, size=128)] + [
+    F(f"Mass_{k}", "f8", 128 + 8 * k, "ok" if k == 5 else "inf",
+      note="masses 0/1 equal and 2-4 zero in sample") for k in range(6)
+] + _damping(176)
+
+# (class kind, count field name in PROJECT, record size, layout) in block order
+CLASS_KINDS = [
+    ("elfrm", "No_of_elfrm_Classes", ELFRM_SIZE, ELFRM),
+    ("linLink", "No_of_linLink_Classes", LINLINK_SIZE, LINLINK),
+    ("lmass", "No_of_lmass_Classes", LMASS_SIZE, LMASS),
+]
+
+# --------------------------------------------------------------------------
+# Block 7: constraints, variable size: 140 + 128 * No_Slave_Nodes.
+CONSTRAINT_TYPES = {0: "Rigid_Diaphragm", 1: "Rigid_Link"}
+DIAPHRAGM_TYPES = {0: "XYplane"}
+CONSTRAINT = [
+    F("Constraint_Type", "enum", 0, enum=CONSTRAINT_TYPES),
+    F("Master_Node", "wstr", 1, size=128),
+    F("Diaphragm_Type", "enum", 129, enum=DIAPHRAGM_TYPES),
+    F("DOF_0", "bool", 130, "inf", note="DOF 0 and 1 always equal in sample"),
+    F("DOF_1", "bool", 131, "inf", note="DOF 0 and 1 always equal in sample"),
+    F("DOF_2", "bool", 132),
+    F("DOF_3", "bool", 133, "inf", note="DOF 3-5 always equal in sample"),
+    F("DOF_4", "bool", 134, "inf", note="DOF 3-5 always equal in sample"),
+    F("DOF_5", "bool", 135, "inf", note="DOF 3-5 always equal in sample"),
+    F("No_Slave_Nodes", "i4", 136),
+]
+CONSTRAINT_FIXED = 140
+
+# --------------------------------------------------------------------------
+# Block 10: point loads, 270 bytes per record.
+LOAD_SIZE = 270
+LOAD_CATEGORIES = {0: "Permanent Load", 1: "Dynamic Time-history Load"}
+LOAD_DIRECTIONS = {0: "x", 1: "y", 2: "z"}
+LOAD_TYPES = {0: "force", 2: "acceleration"}
+LOAD = [
+    F("Category", "enum", 0, enum=LOAD_CATEGORIES),
+    F("Node", "wstr", 1, size=128),
+    F("Direction", "enum", 129, enum=LOAD_DIRECTIONS),
+    F("Load_Type", "enum", 133, enum=LOAD_TYPES),
+    F("Load_Value", "f8", 134),
+    F("Curve_Name", "wstr", 142, size=128),
+]
