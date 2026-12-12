@@ -3,11 +3,23 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/OrbitControls.js';
 
 // ------------------------------------------------------------------ session
-const hashParams = new URLSearchParams(location.hash.slice(1));
-const TOKEN = hashParams.get('token') || sessionStorage.getItem('seismoview-token') || '';
-if (TOKEN) sessionStorage.setItem('seismoview-token', TOKEN);
-const OPEN_AT_START = hashParams.get('open');
-history.replaceState(null, '', location.pathname);   // keep the token out of the address bar
+// LOCAL mode (standalone page / artifact): files are parsed in the page, no server.
+const LOCAL = !!window.SEISMOVIEW_LOCAL;
+let TOKEN = '', OPEN_AT_START = null;
+if (!LOCAL) {
+  const hashParams = new URLSearchParams(location.hash.slice(1));
+  try { TOKEN = hashParams.get('token') || sessionStorage.getItem('seismoview-token') || ''; } catch { TOKEN = hashParams.get('token') || ''; }
+  try { if (TOKEN) sessionStorage.setItem('seismoview-token', TOKEN); } catch { /* storage unavailable */ }
+  OPEN_AT_START = hashParams.get('open');
+  history.replaceState(null, '', location.pathname);   // keep the token out of the address bar
+}
+
+// backend: the local Python server, or the in-page parser in LOCAL mode
+let localModel = null;
+const backend = {
+  details: async (kind, i) => (LOCAL ? localModel.details(kind, i) : (await api(`/api/details?kind=${kind}&i=${i}`)).sections),
+  table: async (name) => (LOCAL ? localModel.table(name) : (await api(`/api/table?name=${encodeURIComponent(name)}`)).sections),
+};
 
 async function api(path, body) {
   const opt = { headers: { 'X-SeismoView-Token': TOKEN } };
@@ -455,13 +467,13 @@ async function select(kind, i, focus) {
   $('props-title').textContent = label(kind, i);
   $('props').innerHTML = '<p class="hint">Loading…</p>';
   try {
-    const d = await api(`/api/details?kind=${kind}&i=${i}`);
+    const sections = await backend.details(kind, i);
     if (!sel || sel.kind !== kind || sel.i !== i) return;
     let extra = [];
     if (kind === 'element') {
       extra = [{ title: 'Nodes', rows: elemNodes(i).map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) }];
     }
-    renderSections(extra.concat(d.sections), kind === 'node');
+    renderSections(extra.concat(sections), kind === 'node');
     $('status').textContent = label(kind, i);
   } catch (e) {
     $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
@@ -538,8 +550,7 @@ async function showTable(name) {
   $('props-title').textContent = name;
   $('props').innerHTML = '<p class="hint">Loading…</p>';
   try {
-    const d = await api(`/api/table?name=${encodeURIComponent(name)}`);
-    renderSections(d.sections, false);
+    renderSections(await backend.table(name), false);
   } catch (e) { $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`; }
 }
 
@@ -654,6 +665,7 @@ function join(dir, name, sep) { return dir.endsWith(sep) ? dir + name : dir + se
 function fmtSize(n) { return n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (n / 1e3).toFixed(0) + ' kB' : n + ' B'; }
 
 function openDialog() {
+  if (LOCAL) { $('file-input').click(); return; }
   const dlg = $('open-dlg');
   if (!dlg.open) dlg.showModal();
   browse(browsePath || $('open-path').value || '');
@@ -701,13 +713,44 @@ function showModel(geo) {
   document.title = 'SeismoView — ' + geo.path.split(/[\\/]/).pop();
 }
 
+// ------------------------------------------------------------------ LOCAL mode: file input and drag & drop
+async function loadLocalFile(file) {
+  $('busy').hidden = false;
+  $('busy-text').textContent = `Reading ${file.name} (${fmtSize(file.size)}) in this page…`;
+  await new Promise((r) => setTimeout(r, 30));   // let the overlay paint
+  const t0 = performance.now();
+  try {
+    const { openLocalFile } = await import('./local/backend.js');
+    localModel = await openLocalFile(file);
+    localModel.geo.load_seconds = ((performance.now() - t0) / 1000).toFixed(2);
+    $('drop-hint')?.remove();
+    showModel(localModel.geo);
+  } catch (e) {
+    $('props-title').textContent = 'Could not open file';
+    $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
+    $('status').textContent = 'Open failed: ' + file.name;
+  }
+  $('busy').hidden = true;
+}
+if (LOCAL) {
+  $('file-input').addEventListener('change', (e) => { if (e.target.files[0]) loadLocalFile(e.target.files[0]); e.target.value = ''; });
+  const vp = $('viewport');
+  vp.addEventListener('dragover', (e) => { e.preventDefault(); vp.classList.add('drag'); });
+  vp.addEventListener('dragleave', () => vp.classList.remove('drag'));
+  vp.addEventListener('drop', (e) => {
+    e.preventDefault(); vp.classList.remove('drag');
+    if (e.dataTransfer.files[0]) loadLocalFile(e.dataTransfer.files[0]);
+  });
+  $('drop-hint')?.querySelector('button')?.addEventListener('click', () => $('file-input').click());
+}
+
 // ------------------------------------------------------------------ toolbar & keys
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => setView(b.dataset.view);
 $('up-axis').onchange = (e) => setUp(e.target.value);
 $('show-nodes').onchange = (e) => { if (objs.nodes) { objs.nodes.visible = e.target.checked; requestRender(); } };
 $('btn-clear').onclick = clearSelection;
 window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || $('open-dlg').open) return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || $('open-dlg')?.open) return;
   if (e.key === '/') { e.preventDefault(); $('search').focus(); }
   else if (e.key === 'o' || e.key === 'O') openDialog();
   else if (e.key === 'f' || e.key === 'F') setView('fit');
@@ -718,6 +761,7 @@ window.addEventListener('keydown', (e) => {
 makeControls();
 requestRender();
 (async () => {
+  if (LOCAL) return;
   try {
     const st = await api('/api/state');
     browsePath = st.start_dir;

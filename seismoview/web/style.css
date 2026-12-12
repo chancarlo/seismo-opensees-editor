@@ -102,3 +102,22 @@ dialog .row.small { color: var(--muted); }
   border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .error-box { color: var(--err); white-space: pre-wrap; }
+
+.drop-hint { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; text-align: center; color: var(--muted); padding: 20px; }
+.drop-hint .big { font-size: 22px; color: var(--text); margin: 0 0 6px; }
+.drop-hint .small { font-size: 12px; margin-top: 18px; }
+.drop-hint button { padding: 8px 18px; font-size: 15px; }
+#viewport.drag { outline: 2px dashed var(--accent); outline-offset: -8px; }
+code { font-family: ui-monospace, Consolas, monospace; }
+
+@media (max-width: 900px) {
+  body { overflow: auto; }
+  #bar { flex-wrap: wrap; }
+  .search { order: 10; flex-basis: 100%; max-width: none; }
+  main { flex-direction: column; }
+  #viewport { flex: none; height: 62vh; }
+  aside, #right { width: auto; border: 0; border-top: 1px solid var(--line); }
+  #left { order: 3; }
+  #right { order: 2; }
+}

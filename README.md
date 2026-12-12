@@ -30,6 +30,13 @@ or start without a file and use **Open…** in the page. Options:
 Requirements: Python 3.9+, no other packages for `.spf`/`.xml`; `pip install openseespy` for `.py`.
 `pip install -e .` installs a `seismoview` command.
 
+## Browser-only version
+
+`seismoview/web/standalone.html` reads `.spf` and `.xml` files inside the page, with no Python and no
+server (OpenSeesPy scripts are not supported there). `python tools/build_artifact.py` collects it into
+`dist/artifact/`, which any static web server can serve. After changing `seismoview/spf/layout.py`, run
+`python tools/export_layout_js.py` to regenerate the JavaScript copy of the layout.
+
 ## Use
 
 - Rotate: left drag. Pan: right drag. Zoom: wheel (towards the cursor).

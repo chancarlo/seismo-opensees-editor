@@ -11,7 +11,14 @@ Done (minimal first version):
 - SeismoStruct XML reader (`seismoview/ssxml.py`): ground truth for parity tests; also openable in the viewer.
 - OpenSeesPy runner (`seismoview/opensees/`): runs the script in a subprocess with a recording wrapper.
 - Local server (`seismoview/server.py`) and browser viewer (`seismoview/web/`, three.js r187 bundled).
-- Tests: 32 passing, including 10 `.spf`↔`.xml` parity tests on the user's `S52_full_TH` pair (13,160 nodes,
+- Browser-only viewer (no Python, no server) for `.spf` and `.xml`: `seismoview/web/standalone.html` +
+  `seismoview/web/local/*.js` (JS port of the readers; `local/layout.js` is GENERATED from
+  `seismoview/spf/layout.py` by `tools/export_layout_js.py`). `tools/build_artifact.py` assembles it into
+  `dist/artifact/`, published as the claude.ai artifact "SeismoView model viewer"
+  (https://claude.ai/artifact/TPFWjaCF7zJmCb4z1BJG3k, slug d5a8e96e-6e6e-4bf6-8c4e-b30904df70c3).
+  Republish after changes with publish_files (slug + base_version). `tests/test_js_parser.py` checks the
+  JS parser against the Python reader (needs node). `.py` scripts cannot run in the page.
+- Tests: 35 passing, including 10 `.spf`↔`.xml` parity tests on the user's `S52_full_TH` pair (13,160 nodes,
   18,154 elements, 722 classes, 2,459 constraints, 9,779 loads: every decoded field matches).
 
 Performance: S52 (57 MB stream) loads in ~0.5 s; a synthetic 15k-node/25k-element model loads in
