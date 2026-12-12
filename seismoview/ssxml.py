@@ -13,7 +13,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 
-from .model import Model, row, section
+from .model import Model, link, row, section, vec_text
+from .spf import layout as L
 
 
 def flat(e: ET.Element) -> dict[str, str]:
@@ -40,6 +41,7 @@ class XmlProject:
     classes: dict[str, tuple[str, dict]] = field(default_factory=dict)   # name -> (kind, fields)
     constraints: list[dict] = field(default_factory=list)
     loads: list[dict] = field(default_factory=list)
+    sections: list[dict] = field(default_factory=list)
 
 
 def _open(path: str):
@@ -80,6 +82,8 @@ def parse(path: str) -> XmlProject:
             fl = flat(c)
             fl["_slaves"] = [s.text or "" for s in c.find("Slave_Nodes")] if c.find("Slave_Nodes") is not None else []
             p.constraints.append(fl)
+    sec = root.find("Sections")
+    p.sections = [flat(e) for e in sec] if sec is not None else []
     sec = root.find("Point_Loads")
     p.loads = [flat(e) for e in sec] if sec is not None else []
     return p
@@ -115,6 +119,7 @@ def load_ssxml(path: str) -> Model:
         m.elem_nodes.append(ids)
     if missing:
         m.warnings.append(f"{missing} element node references do not match any node name")
+    _overlays(p, m, idx)
     prog = p.program
     m.info = [
         row("File", path),
@@ -125,6 +130,9 @@ def load_ssxml(path: str) -> Model:
         row("Element classes", len(p.classes)),
         row("Constraints", len(p.constraints)),
         row("Point loads", len(p.loads)),
+        row("Supported nodes", len(m.supports)),
+        row("Sections", len(p.sections)),
+        row("Extruded elements", len(m.solid)),
     ] + [row(k, v) for k, v in p.units.items()]
 
     cache: dict = {}
@@ -156,13 +164,15 @@ def load_ssxml(path: str) -> Model:
         cons = n2c.get(name, [])
         if cons:
             out.append(section(f"Constraints ({len(cons)})", [
-                row(f"{c.get('Constraint_Type')} ({role})",
-                    f"master {c.get('Master_Node')}, {len(c['_slaves'])} slave node(s)") for c, role in cons]))
+                dict(row(f"{c.get('Constraint_Type')} ({role})",
+                         f"master {c.get('Master_Node')}, {len(c['_slaves'])} slave node(s)"),
+                     **({"link": ["constraint", c["_k"]]} if "_k" in c else {})) for c, role in cons]))
         lds = n2l.get(name, [])
         if lds:
             out.append(section(f"Point loads ({len(lds)})", [
-                row(ld.get("Category", ""), f"{ld.get('Load_Type')} {ld.get('Direction')} = {ld.get('Load_Value')}"
-                    + (f"  curve {ld['Curve_Name']}" if ld.get("Curve_Name") else "")) for ld in lds]))
+                dict(row(ld.get("Category", ""), f"{ld.get('Load_Type')} {ld.get('Direction')} = {ld.get('Load_Value')}"
+                         + (f"  curve {ld['Curve_Name']}" if ld.get("Curve_Name") else "")),
+                     **({"link": ["load", ld["_k"]]} if "_k" in ld else {})) for ld in lds]))
         return out
 
     def elem_detail(i: int):
@@ -172,12 +182,109 @@ def load_ssxml(path: str) -> Model:
         if cls in p.classes:
             kind, fl = p.classes[cls]
             out.append(section(f"Element class {cls} ({kind})", [row(k, v) for k, v in fl.items()]))
+            sec = secs.get(fl.get("Section", ""))
+            if sec is not None:
+                rows = [row(k, v) for k, v in sec.items() if not k.startswith(("Reinforcement_Patterns/",
+                                                                                "Transverse_Reinforcement/"))]
+                if i in m.solid:
+                    rows.append(row("height direction (derived)", vec_text(m.solid[i][1]), "inf",
+                                    "orientation rule derived from the samples (see NOTES.md)"))
+                out.append(section(f"Section {fl.get('Section')}", rows))
         return out
+
+    secs = {x.get("Name", ""): x for x in p.sections}
+
+    def constraint_detail(k: int):
+        c = p.constraints[m._cons_src[k]]
+        _label, mi, si = m.constraints[k]
+        rows = [link(kk, v, "node", mi) if kk == "Master_Node" else row(kk, v)
+                for kk, v in c.items() if not kk.startswith(("_", "Slave_Nodes/"))]
+        return [section("Constraint", rows),
+                section(f"Slave nodes ({len(si)})", [link(f"slave {j + 1}", m.node_names[n], "node", n)
+                                                     for j, n in enumerate(si[:2000])])]
+
+    def load_detail(k: int):
+        ld = p.loads[m._load_src[k]]
+        return [section("Point load", [link(kk, v, "node", m.loads[k][0]) if kk == "Node" else row(kk, v)
+                                       for kk, v in ld.items() if not kk.startswith("_")])]
+
+    m.constraint_detail = constraint_detail
+    m.load_detail = load_detail
 
     m.node_detail = node_detail
     m.elem_detail = elem_detail
     m.extra_tables = {
+        "Sections": lambda: [section(f"Sections ({len(p.sections)})", [
+            row(x.get("Name", ""), f"{x.get('Type')}  " + " x ".join(
+                v for k, v in x.items() if k.startswith("Section_Dimensions/"))) for x in p.sections])],
         "Project data": lambda: [section("Program", [row(k, v) for k, v in p.program.items()]),
                                  section("Project data", [row(k, v) for k, v in p.project.items()])],
     }
     return m
+
+
+_DIRS = {v: k for k, v in L.LOAD_DIRECTIONS.items()}
+
+
+def _f(x: dict, k: str) -> float:
+    try:
+        return float(x.get(k, "0"))
+    except ValueError:
+        return 0.0
+
+
+def _overlays(p: XmlProject, m: Model, idx: dict):
+    """Supports, constraints, loads, releases, offsets and extruded sections."""
+    for i, n in enumerate(p.nodes):
+        fx = [n.get(f"Fixed_Directions/Is_Fixed_Dir_{k}") == "true" for k in range(6)]
+        if any(fx):
+            m.supports.append((i, "".join("1" if b else "0" for b in fx)))
+    m._cons_src = []
+    for k, c in enumerate(p.constraints):
+        mi = idx.get(c.get("Master_Node", ""))
+        si = [idx[x] for x in c["_slaves"] if x in idx]
+        if mi is None or len(si) != len(c["_slaves"]):
+            m.warnings.append(f"constraint with master {c.get('Master_Node')!r} names nodes that do not exist; "
+                              "not drawn")
+            continue
+        c["_k"] = len(m.constraints)
+        m.constraints.append((c.get("Constraint_Type", "?"), mi, si))
+        m._cons_src.append(k)
+    m._load_src = []
+    for k, ld in enumerate(p.loads):
+        ni = idx.get(ld.get("Node", ""))
+        if ni is None:
+            continue
+        ld["_k"] = len(m.loads)
+        m.loads.append((ni, _DIRS.get(ld.get("Direction", ""), -1), _f(ld, "Load_Value"),
+                        f"{ld.get('Category', '?')} ({ld.get('Load_Type', '?')})"))
+        m._load_src.append(k)
+    m.release_labels = [f"Release_{k}" for k in range(6)]
+    secs = {x.get("Name", ""): x for x in p.sections}
+    cache: dict = {}
+    for i, e in enumerate(p.elements):
+        if len(m.elem_nodes[i]) != 2:
+            continue
+        rel = [e.get(f"ElementReleases/Release_{k}") == "true" for k in range(6)]
+        if any(rel):
+            m.releases[i] = "".join("1" if b else "0" for b in rel)
+        off = tuple(_f(e, f"Project_Element_Offset{a}{n}") for n in (1, 2) for a in "XYZ")
+        if any(off):
+            m.end_offsets[i] = off
+        cls = p.classes.get(e.get("Project_Element_class", ""))
+        if not cls or cls[0] != "elfrm":
+            continue
+        sec = secs.get(cls[1].get("Section", ""))
+        if not sec or sec.get("Type") not in L.SECTION_SHAPES:
+            continue
+        hh, bb = _f(sec, "Section_Dimensions/Dimension_ID0"), _f(sec, "Section_Dimensions/Dimension_ID1")
+        if not (hh > 0 and bb > 0):
+            continue
+        pts = [[_f(e, f"Project_Element_{a}{n}") for a in "XYZ"] for n in ("1", "2", "1_orient")]
+        hdir, _ = L.height_direction(pts[0], pts[1], pts[2], e.get("Project_Element_node1_orient", ""))
+        if hdir is None:
+            continue
+        m.solid[i] = (m.add_profile({"shape": "rect", "h": hh, "b": bb, "label": sec.get("Name", "")}, cache), hdir)
+    m.solid_note = ("Extruded shapes: section height along the element's orientation direction (rule derived "
+                    "from the samples), width across it. Only sections of type "
+                    + ", ".join(sorted(L.SECTION_SHAPES)) + " are drawn.")

@@ -20,7 +20,7 @@ OUT = ROOT / "dist" / "artifact"
 sys.path.insert(0, str(ROOT / "tools"))
 import export_layout_js  # noqa: E402
 
-FILES = ["app.js", "style.css", "local/backend.js", "local/layout.js", "local/spf.js", "local/ssxml.js",
+FILES = ["app.js", "style.css", "local/backend.js", "local/layout.js", "local/overlay.js", "local/spf.js", "local/ssxml.js",
          "local/zip.js", "vendor/three.module.js", "vendor/three.core.js", "vendor/OrbitControls.js",
          "vendor/LICENSE-three.txt"]
 

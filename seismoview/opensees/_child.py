@@ -44,6 +44,8 @@ TAGGED = {"node": 0, "element": 1, "geomTransf": 1, "uniaxialMaterial": 1, "nDMa
           "limitCurve": 1, "damping": 1, "region": 0}
 PER_NODE = {"fix": 0, "fixX": None, "fixY": None, "fixZ": None, "mass": 0, "load": 0, "sp": 0}
 CONSTRAINT_CMDS = {"equalDOF", "equalDOF_Mixed", "rigidLink", "rigidDiaphragm"}
+# fibre-section contents: recorded with the tag of the section being defined
+SECTION_PARTS = {"patch", "layer", "fiber"}
 
 MAX_CALLS = 2_000_000
 
@@ -72,6 +74,7 @@ class Recorder:
         self.skipped: dict[str, int] = {}
         self.ncalls = 0
         self.pattern = None              # current load pattern tag
+        self.section = None              # current section tag
 
     def make(self, name: str, fn):
         rec = self
@@ -92,14 +95,19 @@ class Recorder:
                 rec.skipped[name] = rec.skipped.get(name, 0) + 1
                 return 0
             out = fn(*args, **kwargs)
-            if name in TAGGED or name in PER_NODE or name in CONSTRAINT_CMDS or name == "model":
+            if (name in TAGGED or name in PER_NODE or name in CONSTRAINT_CMDS or name in SECTION_PARTS
+                    or name == "model"):
                 if len(rec.calls) < MAX_CALLS:
                     entry = [name, jsonable(list(args))]
                     if name == "load" or name == "sp":
                         entry.append(rec.pattern)
+                    elif name in SECTION_PARTS:
+                        entry.append(rec.section)
                     rec.calls.append(entry)
                 if name == "pattern" and len(args) > 1:
                     rec.pattern = args[1]
+                elif name == "section" and len(args) > 1:
+                    rec.section = args[1]
             elif name == "wipe":
                 rec.calls.clear()
                 rec.pattern = None

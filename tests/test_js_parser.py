@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from seismoview.loader import load_model
+from seismoview.server import clean
 
 from spf_synth import ELEMS, NODES, build_stream, zip_bytes
 from test_spf_xml_parity import PAIRS
@@ -15,6 +16,15 @@ from test_spf_xml_parity import PAIRS
 HERE = Path(__file__).parent
 ROOT = HERE.parent
 NODE = shutil.which("node")
+
+
+def _has_playwright() -> bool:
+    if NODE is None:
+        return False
+    return subprocess.run([NODE, "-e", "require('playwright')"], capture_output=True, cwd=HERE).returncode == 0
+
+
+HAS_PLAYWRIGHT = _has_playwright()
 
 
 def test_layout_js_is_up_to_date():
@@ -28,6 +38,7 @@ def test_layout_js_is_up_to_date():
 
 def strip(sections):
     """Compare titles, keys, values and statuses (notes are formatted differently)."""
+    sections = clean(sections)
     out = []
     for s in sections:
         rows = [] if s["title"].startswith("Point loads") else [(r["k"], r["v"], r["s"]) for r in s["rows"]]
@@ -35,15 +46,28 @@ def strip(sections):
     return json.loads(json.dumps(out))
 
 
-def compare(path: Path, tmp_path: Path, nodes: list, elems: list):
+OVERLAY_KEYS = ("dofs", "supports", "constraints", "loads", "masses", "end_offsets", "releases")
+
+
+def compare(path: Path, tmp_path: Path, nodes: list, elems: list, cons=(0, 1, 5), loads=(0, 1, 5),
+            browser: bool = False):
     out = tmp_path / "js.json"
-    subprocess.run([NODE, str(HERE / "js_dump.mjs"), str(path), str(out),
-                    ",".join(map(str, nodes)), ",".join(map(str, elems))], check=True, timeout=300)
+    dumper = "js_dump_browser.cjs" if browser else "js_dump.mjs"
+    subprocess.run([NODE, str(HERE / dumper), str(path), str(out),
+                    ",".join(map(str, nodes)), ",".join(map(str, elems)),
+                    ",".join(map(str, cons)), ",".join(map(str, loads))], check=True, timeout=600)
     js = json.loads(out.read_text())
     m = load_model(str(path))
     py = json.loads(json.dumps(m.geometry()))
-    for k in ("nodes", "elements", "ndm", "up"):
+    for k in ("nodes", "elements", "ndm", "up") + OVERLAY_KEYS:
         assert js["geo"][k] == py[k], k
+    a, b = js["geo"]["solid"], py["solid"]
+    assert (a["elems"], a["prof"], a["profiles"], a["note"]) == (b["elems"], b["prof"], b["profiles"], b["note"])
+    assert len(a["dir"]) == len(b["dir"]) and all(abs(x - y) < 1e-12 for x, y in zip(a["dir"], b["dir"]))
+    for i, d in js["constraints"].items():
+        assert strip(d) == strip(m.details("constraint", int(i))), f"constraint {i}"
+    for i, d in js["loads"].items():
+        assert strip(d) == strip(m.details("load", int(i))), f"load {i}"
     assert js["geo"]["warnings"] == py["warnings"]
     assert [r["k"] for r in js["geo"]["info"]] == [r["k"] for r in py["info"]]
     for i in nodes:
@@ -65,4 +89,17 @@ def test_js_matches_python_synthetic(tmp_path):
 @pytest.mark.parametrize("pair", PAIRS, ids=lambda p: p[0].stem)
 def test_js_matches_python_on_pairs(pair, tmp_path):
     spf, _ = pair
-    compare(spf, tmp_path, [0, 1, 2, 5000, 13159], [0, 1, 100, 16944, 17000, 18153])
+    n = len(load_model(str(spf)).node_names)
+    pick = lambda xs, top: sorted({min(x, top - 1) for x in xs})  # noqa: E731
+    nodes = pick([0, 1, 2, 5000, 13159], n)
+    elems = pick([0, 1, 2, 3, 100, 4814, 16944, 17000, 18153], len(load_model(str(spf)).elem_names))
+    compare(spf, tmp_path, nodes, elems)
+
+
+@pytest.mark.skipif(not HAS_PLAYWRIGHT or not PAIRS, reason="node + playwright or .spf/.xml pairs missing")
+@pytest.mark.parametrize("pair", PAIRS, ids=lambda p: p[1].name)
+def test_js_matches_python_on_xml(pair, tmp_path):
+    _, xml = pair
+    m = load_model(str(xml))
+    n, ne = len(m.node_names), len(m.elem_names)
+    compare(xml, tmp_path, sorted({0, 1, n - 1}), sorted({0, 1, 2, min(4814, ne - 1), ne - 1}), browser=True)

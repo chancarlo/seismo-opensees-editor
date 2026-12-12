@@ -4,13 +4,14 @@ turn the dumped domain into a viewer Model.  The script file is never modified."
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
 import sys
 import tempfile
 
-from ..model import Model, row, section
+from ..model import Model, link, row, section
 
 
 class OpenSeesError(Exception):
@@ -89,6 +90,7 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
     by_tag: dict[str, dict[str, list]] = {}
     per_node: dict[str, list] = {}
     constraints: list = []
+    parts: dict[str, list] = {}          # section tag -> patch/layer/fiber calls
     for c in calls:
         name, args = c[0], c[1]
         if name in ("node", "region"):
@@ -99,6 +101,9 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
                 per_node.setdefault(str(args[0]), []).append(c)
         elif name in ("equalDOF", "equalDOF_Mixed", "rigidLink", "rigidDiaphragm"):
             constraints.append(c)
+        elif name in ("patch", "layer", "fiber"):
+            if len(c) > 2:
+                parts.setdefault(str(c[2]), []).append(c)
         elif name != "model" and len(args) > 1:
             by_tag.setdefault(name, {})[str(args[1])] = c
 
@@ -142,6 +147,8 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
     if skipped:
         m.warnings.append("skipped commands: " + ", ".join(f"{k} x{v}" for k, v in sorted(skipped.items())))
 
+    src = _overlays(m, nodes, elems, j_nodes, j_elems, j_props, by_tag, per_node, constraints, parts, calls)
+
     m.info = [
         row("File", m.path),
         row("Format", "OpenSeesPy script (run for model building only)"),
@@ -149,6 +156,10 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
         row("ndm", ndm),
         row("Nodes", len(m.node_names)),
         row("Elements", len(m.elem_names)),
+        row("Supported nodes", len(m.supports)),
+        row("Constraints", len(m.constraints)),
+        row("Nodal loads (components)", len(m.loads)),
+        row("Extruded elements", len(m.solid)),
     ]
 
     cache: dict = {}
@@ -230,7 +241,13 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
                            [row(m.elem_names[e], m.elem_types[e]) for e in els[:200]]))
         cons = n2c.get(t, [])
         if cons:
-            out.append(section(f"Constraints ({len(cons)})", [row(c[0], fmt_call(c[0], c[1])) for c in cons[:200]]))
+            out.append(section(f"Constraints ({len(cons)})", [
+                dict(row(c[0], fmt_call(c[0], c[1])), **({"link": ["constraint", src["cons"][id(c)]]}
+                                                          if id(c) in src["cons"] else {})) for c in cons[:200]]))
+        lds = [k for k, ld in enumerate(m.loads) if ld[0] == i][:200]
+        if lds:
+            out.append(section(f"Loads ({len(lds)})", [link(m.loads[k][3], f"{m.dof_label(m.loads[k][1])} = "
+                                                            f"{m.loads[k][2]:g}", "load", k) for k in lds]))
         return out
 
     def elem_detail(i: int):
@@ -254,7 +271,40 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
                     out.append(section(f"geomTransf {tag}", [row("defined by", fmt_call("geomTransf", gt[str(tag)][1]))]))
         if not je:
             out.append(section("Note", [row("printModel JSON", "no entry for this element", "raw")]))
+        if i in m.solid:
+            p_, d_ = m.solid[i]
+            pr = m.profiles[p_]
+            rows = [row("derived from", pr["label"])]
+            rows += [row(k, v) for k, v in pr.items() if k not in ("label",)]
+            rows.append(row("local y (height) direction", [round(t, 6) for t in d_]))
+            out.append(section("Extruded view", rows))
+        if i in m.end_offsets:
+            out.append(section("Joint offsets (geomTransf -jntOffset)", [row("dI, dJ", list(m.end_offsets[i]))]))
         return out
+
+    def constraint_detail(k: int):
+        c = src["cons_calls"][k]
+        _label, mi, si = m.constraints[k]
+        return [section("Constraint", [row("defined by", fmt_call(c[0], c[1])),
+                                       link("retained (master) node", m.node_names[mi], "node", mi)]),
+                section(f"Constrained nodes ({len(si)})", [link(f"node {j + 1}", m.node_names[n], "node", n)
+                                                           for j, n in enumerate(si[:2000])])]
+
+    def load_detail(k: int):
+        c = src["load_calls"][k]
+        n, dof, val, cat = m.loads[k]
+        rows = [row("category", cat), link("node", m.node_names[n], "node", n),
+                row("DOF", m.dof_label(dof)), row("value", val)]
+        if c is not None:
+            rows.append(row("defined by", fmt_call(c[0], c[1])))
+            pat = c[2] if len(c) > 2 else None
+            pc = by_tag.get("pattern", {}).get(str(pat)) if pat is not None else None
+            if pc:
+                rows.append(row("pattern", fmt_call(pc[0], pc[1])))
+        return [section("Load", rows)]
+
+    m.constraint_detail = constraint_detail
+    m.load_detail = load_detail
 
     def defs_table(cmds):
         def make():
@@ -288,3 +338,225 @@ def load_opensees(path: str, mode: str = "stop", timeout: float = 300.0) -> Mode
                                         [row(c[0], fmt_call(c[0], c[1])) for c in constraints[:5000]])],
     }
     return m
+
+
+# ---------------------------------------------------------------- overlays
+def _dof_labels(ndm: int, ndf: int) -> list[str]:
+    table = {(3, 6): ["x", "y", "z", "rx", "ry", "rz"], (3, 3): ["x", "y", "z"],
+             (2, 3): ["x", "y", "rz"], (2, 2): ["x", "y"], (1, 1): ["x"]}
+    return table.get((ndm, ndf), [f"dof {k + 1}" for k in range(ndf)])
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _cross(a, b):
+    return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+
+
+def _unit(a):
+    n = math.sqrt(sum(t * t for t in a))
+    return [t / n for t in a] if n > 1e-12 else None
+
+
+def _section_profile(tag: str, parts: dict, j_sec: dict | None, ndm: int):
+    """Outline of a section in local (y, z): from recorded patches, else from
+    printModel fibres, else an equivalent rectangle from A and I."""
+    calls = parts.get(tag, [])
+    patches = [c[1] for c in calls if c[0] == "patch" and c[1]]
+    circ = [a for a in patches if str(a[0]) == "circ" and len(a) >= 8]
+    if patches and len(circ) == len(patches):
+        cy, cz = {a[4] for a in circ}, {a[5] for a in circ}
+        if len(cy) == 1 and len(cz) == 1:
+            r = max(float(a[7]) for a in circ)
+            return {"shape": "circle", "d": 2 * r, "cy": float(next(iter(cy))), "cz": float(next(iter(cz))),
+                    "label": f"section {tag}: circular patches"}
+    ys, zs = [], []
+    for a in patches:
+        kind = str(a[0])
+        if kind in ("rect", "quad", "quadr", "rectangular", "quadrilateral"):
+            pts = [x for x in a[4:] if _num(x) is not None]
+            ys += pts[0::2]
+            zs += pts[1::2]
+        elif kind == "circ" and len(a) >= 8:
+            ys += [a[4] - a[7], a[4] + a[7]]
+            zs += [a[5] - a[7], a[5] + a[7]]
+    if ys and zs:
+        y0, y1, z0, z1 = min(ys), max(ys), min(zs), max(zs)
+        if y1 > y0 and z1 > z0:
+            return {"shape": "rect", "h": y1 - y0, "b": z1 - z0, "cy": (y0 + y1) / 2, "cz": (z0 + z1) / 2,
+                    "label": f"section {tag}: extent of its patches"}
+    if j_sec:
+        fib = j_sec.get("fibers") or []
+        if fib:
+            ys, zs, area = [], [], 0.0
+            for fb in fib:
+                c, a = fb.get("coord") or [], _num(fb.get("area")) or 0.0
+                half = math.sqrt(max(a, 0.0)) / 2
+                area += a
+                if c:
+                    ys += [c[0] - half, c[0] + half]
+                    if len(c) > 1:
+                        zs += [c[1] - half, c[1] + half]
+            if ys:
+                h = max(ys) - min(ys)
+                if zs:
+                    b = max(zs) - min(zs)
+                    cz = (max(zs) + min(zs)) / 2
+                else:
+                    b, cz = (area / h if h > 0 else 0.0), 0.0
+                if h > 0 and b > 0:
+                    return {"shape": "rect", "h": h, "b": b, "cy": (max(ys) + min(ys)) / 2, "cz": cz,
+                            "label": f"section {tag}: extent of its fibres"}
+        prof = _equivalent_rect(j_sec, ndm)
+        if prof:
+            prof["label"] = f"section {tag}: " + prof["label"]
+            return prof
+    return None
+
+
+def _equivalent_rect(obj: dict, ndm: int):
+    a, iz, iy = _num(obj.get("A")), _num(obj.get("Iz")), _num(obj.get("Iy"))
+    if not a or a <= 0 or not iz or iz <= 0:
+        return None
+    h = math.sqrt(12 * iz / a)
+    if ndm == 3 and iy and iy > 0:
+        b = math.sqrt(12 * iy / a)
+        lab = "equivalent rectangle from A, Iz, Iy"
+    else:
+        b = a / h
+        lab = "equivalent rectangle from A and Iz"
+    return {"shape": "rect", "h": h, "b": b, "label": lab}
+
+
+def _overlays(m, nodes, elems, j_nodes, j_elems, j_props, by_tag, per_node, constraints, parts, calls):
+    ndm = m.ndm
+    tag_index = {t: i for i, t in enumerate(m.node_names)}
+    ndfs = [j_nodes.get(t, {}).get("ndf") for t in m.node_names]
+    ndfs = [x for x in ndfs if isinstance(x, int)]
+    ndf = max(set(ndfs), key=ndfs.count) if ndfs else (6 if ndm == 3 else 3)
+    m.dof_labels = _dof_labels(ndm, ndf)
+    src: dict = {"cons": {}, "cons_calls": [], "load_calls": []}
+
+    for i, n in enumerate(nodes):
+        fx = n.get("fixed") or []
+        if fx:
+            nd = max(ndf, max(fx))
+            m.supports.append((i, "".join("1" if k + 1 in fx else "0" for k in range(nd))))
+        ms = [x for x in (n.get("mass") or []) if isinstance(x, (int, float))]
+        if any(ms):
+            m.masses.append((i, max(abs(x) for x in ms[:min(len(ms), ndm)]) or max(abs(x) for x in ms)))
+
+    for c in constraints:
+        name, a = c[0], c[1]
+        try:
+            if name in ("equalDOF", "equalDOF_Mixed"):
+                r, cs, label = a[0], [a[1]], name
+            elif name == "rigidLink":
+                r, cs, label = a[1], [a[2]], f"rigidLink {a[0]}"
+            else:
+                r, cs, label = a[1], list(a[2:]), "rigidDiaphragm"
+        except IndexError:
+            continue
+        mi = tag_index.get(str(r))
+        si = [tag_index[str(t)] for t in cs if str(t) in tag_index]
+        if mi is None or not si:
+            continue
+        src["cons"][id(c)] = len(m.constraints)
+        src["cons_calls"].append(c)
+        m.constraints.append((label, mi, si))
+
+    pat_type = {tag: str(c[1][0]) for tag, c in by_tag.get("pattern", {}).items() if c[1]}
+    for c in calls:
+        if c[0] not in ("load", "sp") or not c[1]:
+            continue
+        ni = tag_index.get(str(c[1][0]))
+        if ni is None:
+            continue
+        pat = c[2] if len(c) > 2 else None
+        where = f"pattern {pat} ({pat_type.get(str(pat), '?')})" if pat is not None else "no pattern"
+        if c[0] == "load":
+            vals = [x for x in c[1][1:] if _num(x) is not None]
+            for k, v in enumerate(vals):
+                if v:
+                    m.loads.append((ni, k if k < len(m.dof_labels) else -1, float(v), f"load, {where}"))
+                    src["load_calls"].append(c)
+        elif len(c[1]) >= 3 and _num(c[1][2]) is not None and isinstance(c[1][1], int):
+            k = c[1][1] - 1
+            m.loads.append((ni, k if 0 <= k < len(m.dof_labels) else -1, float(c[1][2]),
+                            f"imposed displacement (sp), {where}"))
+            src["load_calls"].append(c)
+    for tag, c in by_tag.get("pattern", {}).items():
+        a = c[1]
+        if a and str(a[0]) == "UniformExcitation" and len(a) > 2 and isinstance(a[2], int):
+            fact = 1.0
+            if "-fact" in a and a.index("-fact") + 1 < len(a) and _num(a[a.index("-fact") + 1]) is not None:
+                fact = float(a[a.index("-fact") + 1])
+            for ni, _fx in m.supports:
+                m.loads.append((ni, a[2] - 1 if 0 < a[2] <= len(m.dof_labels) else -1, fact,
+                                f"UniformExcitation pattern {tag} (ground acceleration)"))
+                src["load_calls"].append(c)
+
+    # releases, joint offsets and extruded shapes of beam-column elements
+    m.release_labels = ["Mz at I", "Mz at J", "My at I", "My at J"]
+    transf_json = j_props.get("crdTransformations", {})
+    transf_calls = by_tag.get("geomTransf", {})
+    sec_json = j_props.get("sections", {})
+    prof_cache: dict = {}
+    sec_prof: dict = {}
+    for i, e in enumerate(elems):
+        if len(m.elem_nodes[i]) != 2:
+            continue
+        t = m.elem_names[i]
+        je = j_elems.get(t, {})
+        rz = je.get("releasez", je.get("release", 0)) or 0
+        ry = je.get("releasey", 0) or 0
+        if isinstance(rz, int) and isinstance(ry, int) and (rz or ry):
+            m.releases[i] = "".join("1" if x else "0" for x in (rz & 1, rz & 2, ry & 1, ry & 2))
+        tr = je.get("crdTransformation")
+        call = transf_calls.get(str(tr)) if tr is not None else None
+        if call and "-jntOffset" in call[1]:
+            k = call[1].index("-jntOffset")
+            v = [float(x) for x in call[1][k + 1:] if _num(x) is not None]
+            if ndm == 3 and len(v) >= 6:
+                m.end_offsets[i] = tuple(v[:6])
+            elif ndm == 2 and len(v) >= 4:
+                m.end_offsets[i] = (v[0], v[1], 0.0, v[2], v[3], 0.0)
+        # profile
+        prof = None
+        secs = je.get("sections")
+        if isinstance(secs, list) and secs:
+            st = str(secs[0])
+            if st not in sec_prof:
+                sec_prof[st] = _section_profile(st, parts, sec_json.get(st), ndm)
+            prof = sec_prof[st]
+        elif "A" in je and "Iz" in je:
+            prof = _equivalent_rect(je, ndm)
+        elif "truss" in str(je.get("type", m.elem_types[i])).lower() and _num(je.get("A")):
+            prof = {"shape": "circle", "d": math.sqrt(4 * je["A"] / math.pi), "label": "equivalent circle from A"}
+        if not prof:
+            continue
+        a_, b_ = m.elem_nodes[i]
+        p1, p2 = m.coords[3 * a_:3 * a_ + 3], m.coords[3 * b_:3 * b_ + 3]
+        x = _unit([q - p for p, q in zip(p1, p2)])
+        if x is None:
+            continue
+        if ndm == 2:
+            y = [-x[1], x[0], 0.0]
+        else:
+            vec = None
+            tj = transf_json.get(str(tr), {}) if tr is not None else {}
+            if isinstance(tj.get("vecInLocXZPlane"), list):
+                vec = tj["vecInLocXZPlane"]
+            elif call and len(call[1]) >= 5:
+                vec = call[1][2:5]
+            if vec is None:     # trusses: any direction normal to the axis
+                vec = [0.0, 0.0, 1.0] if abs(x[2]) < 0.9 else [1.0, 0.0, 0.0]
+            y = _unit(_cross([float(t) for t in vec], x))
+            if y is None:
+                continue
+        m.solid[i] = (m.add_profile(prof, prof_cache), tuple(0.0 if abs(t) < 1e-12 else t for t in y))
+    m.solid_note = ("Extruded shapes from the sections (patch or fibre extent) or an equivalent rectangle from "
+                    "A and I; height along local y (from geomTransf), width along local z.")
+    return src

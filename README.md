@@ -40,10 +40,16 @@ server (OpenSeesPy scripts are not supported there). `python tools/build_artifac
 ## Use
 
 - Rotate: left drag. Pan: right drag. Zoom: wheel (towards the cursor).
-- Click a node or element to see all its properties; click again on the same spot to cycle through
+- Click a node, element, support, constraint or load to see all its properties; click again on the same spot to cycle through
   overlapping items. Esc clears the selection.
 - Search (`/`) by node or element name; Enter jumps to the first match.
 - Views: Fit, Iso, Top, Front, Side; vertical axis Z or Y; show/hide nodes and element types.
+- **Lines / Extruded** (key `E`): extruded mode draws frame members with their section shape and size,
+  oriented by the element's local axes; colour by element type, orientation or section; opacity slider.
+- Supports (■ fixed, ▲ pinned, ◆ partially restrained), constraints (rigid links, rigid diaphragms,
+  equalDOF: lines from the master node), nodal loads (arrows), nodal masses, element releases and rigid end
+  offsets are drawn, each with a toggle in the left panel; click one to see its properties. Zero-length
+  elements (links, springs) are drawn as ⊠ and one-node elements (masses) as dots.
 - **Tables** (left panel) show file-level data: for `.spf` the file structure and decoding status of every
   block, project counts, element classes, constraints; for `.py` the script run log, materials, sections,
   transformations and constraints.

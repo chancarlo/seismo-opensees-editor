@@ -61,3 +61,28 @@ def test_script_error_keeps_partial_model(tmp_path):
     assert m.node_names == ["1"]
     assert any("boom" in w for w in m.warnings)
     assert os.listdir(tmp_path) == ["err.py"]
+
+
+def test_overlays_supports_constraints_loads_and_shapes():
+    m = load_opensees(str(DATA / "overlays3d.py"))
+    n = m.node_names.index
+    e = m.elem_names.index
+    assert dict(m.supports) == {n("1"): "111111", n("4"): "111000"}
+    assert m.constraints == [("rigidLink beam", n("3"), [n("5")])]
+    assert (n("2"), 0, 10.0, "load, pattern 1 (Plain)") in m.loads
+    assert (n("2"), 2, -50.0, "load, pattern 1 (Plain)") in m.loads
+    ground = [ld for ld in m.loads if ld[3].startswith("UniformExcitation")]
+    assert sorted(ld[0] for ld in ground) == [n("1"), n("4")] and all(ld[1] == 0 for ld in ground)
+    # circular fibre section from its patch, offset rectangle from its patch
+    col = m.profiles[m.solid[e("1")][0]]
+    assert col["shape"] == "circle" and abs(col["d"] - 0.6) < 1e-12
+    beam = m.profiles[m.solid[e("3")][0]]
+    assert beam["shape"] == "rect" and abs(beam["h"] - 0.6) < 1e-12 and abs(beam["b"] - 0.3) < 1e-12
+    assert abs(beam["cy"] + 0.1) < 1e-12
+    # local y = vecxz x local x: beam along +X with vecxz +Z -> local y = +Y
+    assert m.solid[e("3")][1] == (0.0, 1.0, 0.0)
+    assert m.end_offsets[e("3")] == (0.2, 0.0, 0.0, -0.2, 0.0, 0.0)
+    assert m.releases[e("4")] == "0100"          # -releasez 2: Mz released at end J
+    g = m.geometry()
+    assert g["constraints"]["types"] == ["rigidLink beam"] and g["solid"]["elems"] == sorted(m.solid)
+    assert m.details("constraint", 0)[0]["rows"][0]["v"] == "rigidLink('beam', 3, 5)"

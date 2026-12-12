@@ -31,6 +31,13 @@
   <label class="opt" title="Vertical axis of the model">Up
     <select id="up-axis"><option value="z">Z</option><option value="y">Y</option></select>
   </label>
+  <div class="views seg" id="mode-btns" title="Draw members as lines, or extruded with their section shapes">
+    <button data-mode="lines" class="on">Lines</button>
+    <button data-mode="solid">Extruded</button>
+  </div>
+  <label class="opt" id="opacity-opt" hidden title="Opacity of the extruded members">Opacity
+    <input type="range" id="solid-opacity" min="0.15" max="1" step="0.05" value="1">
+  </label>
   <label class="opt"><input type="checkbox" id="show-nodes" checked> Nodes</label>
 </header>
 
@@ -43,7 +50,19 @@
     </section>
     <section>
       <h2>Element types</h2>
+      <label class="opt colorby">Colour by
+        <select id="color-by">
+          <option value="type">element type</option>
+          <option value="orient">orientation (vertical / horizontal / inclined)</option>
+          <option value="section">section</option>
+        </select>
+      </label>
+      <div id="color-key" class="legend"></div>
       <div id="legend" class="legend"></div>
+    </section>
+    <section>
+      <h2>Supports, constraints, loads</h2>
+      <div id="layers" class="legend"></div>
     </section>
     <section>
       <h2>Tables</h2>
@@ -70,7 +89,7 @@
       <button id="btn-clear" title="Clear selection (Esc)" hidden>Clear</button>
     </div>
     <div id="props" class="props">
-      <p class="hint">Click a node or element in the view, or search by name.<br>
+      <p class="hint">Click a node, element, support, constraint or load in the view, or search by name.<br>
       Repeated clicks on the same spot cycle through overlapping items.</p>
       <p class="hint legend-status"><span class="badge inf">unverified</span> value read at a position inferred from
       the file layout but not yet confirmed against an XML export.<br>

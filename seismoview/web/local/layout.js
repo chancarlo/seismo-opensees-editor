@@ -4,6 +4,7 @@ export const L = {
  "HEADER_SIZE": 144,
  "BLOCK_HEADER": 13,
  "KNOWN_FORMATS": {
+  "101": "SeismoStruct 2026 (Version 2026, Release 2, Build 50)",
   "102": "SeismoStruct 2027 (Version 2027, Release 1, Build 2)"
  },
  "BLOCK_NAMES": {
@@ -251,17 +252,15 @@ export const L = {
    "name": "Fixed_Dir_0 (x)",
    "kind": "bool",
    "off": 153,
-   "status": "inf",
-   "width": 1,
-   "note": "dir 0 and 1 always equal in sample"
+   "status": "ok",
+   "width": 1
   },
   {
    "name": "Fixed_Dir_1 (y)",
    "kind": "bool",
    "off": 154,
-   "status": "inf",
-   "width": 1,
-   "note": "dir 0 and 1 always equal in sample"
+   "status": "ok",
+   "width": 1
   },
   {
    "name": "Fixed_Dir_2 (z)",
@@ -318,6 +317,7 @@ export const L = {
  "ELEM_SIZE": 1976,
  "ELEM_NODE_SLOTS": 8,
  "ELEM_NODE_OFF": 285,
+ "ELEM_XYZ_OFF": 1565,
  "ELEM_TYPES": {
   "4": "elfrm",
   "8": "lmass",
@@ -663,7 +663,7 @@ export const L = {
    "off": 1805,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Project_Element_OffsetY1",
@@ -671,7 +671,7 @@ export const L = {
    "off": 1813,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Project_Element_OffsetZ1",
@@ -679,7 +679,7 @@ export const L = {
    "off": 1821,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Project_Element_OffsetX2",
@@ -687,7 +687,7 @@ export const L = {
    "off": 1829,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Project_Element_OffsetY2",
@@ -695,7 +695,7 @@ export const L = {
    "off": 1837,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Project_Element_OffsetZ2",
@@ -703,13 +703,13 @@ export const L = {
    "off": 1845,
    "status": "inf",
    "width": 8,
-   "note": "all offsets are 0 in the sample"
+   "note": "all offsets are 0 in every sample"
   },
   {
    "name": "Release_0",
    "kind": "bool",
    "off": 1853,
-   "status": "inf",
+   "status": "ok",
    "width": 1
   },
   {
@@ -723,7 +723,7 @@ export const L = {
    "name": "Release_2",
    "kind": "bool",
    "off": 1855,
-   "status": "inf",
+   "status": "ok",
    "width": 1
   },
   {
@@ -738,14 +738,16 @@ export const L = {
    "kind": "bool",
    "off": 1857,
    "status": "inf",
-   "width": 1
+   "width": 1,
+   "note": "never set in the samples"
   },
   {
    "name": "Release_5",
    "kind": "bool",
    "off": 1858,
    "status": "inf",
-   "width": 1
+   "width": 1,
+   "note": "never set in the samples"
   },
   {
    "name": "Project_Element_Activation",
@@ -1250,17 +1252,15 @@ export const L = {
    "name": "DOF_0",
    "kind": "bool",
    "off": 130,
-   "status": "inf",
-   "width": 1,
-   "note": "DOF 0 and 1 always equal in sample"
+   "status": "ok",
+   "width": 1
   },
   {
    "name": "DOF_1",
    "kind": "bool",
    "off": 131,
-   "status": "inf",
-   "width": 1,
-   "note": "DOF 0 and 1 always equal in sample"
+   "status": "ok",
+   "width": 1
   },
   {
    "name": "DOF_2",
@@ -1361,5 +1361,93 @@ export const L = {
    "width": 128,
    "size": 128
   }
- ]
+ ],
+ "CONSTRAINT_TYPES": {
+  "0": "Rigid_Diaphragm",
+  "1": "Rigid_Link"
+ },
+ "LOAD_CATEGORIES": {
+  "0": "Permanent Load",
+  "1": "Dynamic Time-history Load"
+ },
+ "LOAD_TYPES": {
+  "0": "force",
+  "2": "acceleration"
+ },
+ "LOAD_DIRECTIONS": {
+  "0": "x",
+  "1": "y",
+  "2": "z"
+ },
+ "SECTION_SIZES": {
+  "rcrs": 25781,
+  "rcars": 25709
+ },
+ "SECTION": [
+  {
+   "name": "Name",
+   "kind": "wstr",
+   "off": 0,
+   "status": "ok",
+   "width": 128,
+   "size": 128
+  },
+  {
+   "name": "Type",
+   "kind": "sstr",
+   "off": 128,
+   "status": "ok",
+   "width": 17,
+   "size": 17
+  },
+  {
+   "name": "Material_ID0",
+   "kind": "wstr",
+   "off": 145,
+   "status": "ok",
+   "width": 128,
+   "size": 128
+  },
+  {
+   "name": "Material_ID1",
+   "kind": "wstr",
+   "off": 273,
+   "status": "ok",
+   "width": 128,
+   "size": 128
+  },
+  {
+   "name": "Material_ID2",
+   "kind": "wstr",
+   "off": 401,
+   "status": "ok",
+   "width": 128,
+   "size": 128
+  },
+  {
+   "name": "Dimension_ID0",
+   "kind": "f8",
+   "off": 913,
+   "status": "ok",
+   "width": 8
+  },
+  {
+   "name": "Dimension_ID1",
+   "kind": "f8",
+   "off": 921,
+   "status": "ok",
+   "width": 8
+  },
+  {
+   "name": "Dimension_ID2",
+   "kind": "f8",
+   "off": 929,
+   "status": "ok",
+   "width": 8
+  }
+ ],
+ "SECTION_SHAPES": {
+  "rcrs": "rect",
+  "rcars": "rect"
+ }
 };

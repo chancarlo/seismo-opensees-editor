@@ -18,6 +18,7 @@ by a NUL character; bytes after the terminator are uninitialised memory
 
 from __future__ import annotations
 
+import math
 import struct
 from dataclasses import dataclass
 
@@ -150,8 +151,15 @@ BLOCK_HEADER = 13                # marker (9 bytes) + int32 block number
 
 # Version_No values whose layout is described in this module.
 KNOWN_FORMATS = {
+    101: "SeismoStruct 2026 (Version 2026, Release 2, Build 50)",
     102: "SeismoStruct 2027 (Version 2027, Release 1, Build 2)",
 }
+# Version_No 101 was checked against two small pairs (nodes, elements, classes,
+# constraints, sections): every record layout matched 102.  Point loads were not
+# present in the 101 sample .spf files, so the load layout is assumed unchanged.
+
+# Element node counts and drawing: the viewer draws every element whatever its
+# type; 1 node -> point, 2 nodes -> line (zero-length -> marker), 3+ -> panel.
 
 BLOCK_NAMES = {
     0: "project data (counts)", 1: "units", 2: "materials", 3: "sections",
@@ -198,8 +206,8 @@ NODE = [
     F("Y_Coord", "f8", 136),
     F("Z_Coord", "f8", 144),
     F("Is_Structural_Node", "bool", 152, "inf"),
-    F("Fixed_Dir_0 (x)", "bool", 153, "inf", note="dir 0 and 1 always equal in sample"),
-    F("Fixed_Dir_1 (y)", "bool", 154, "inf", note="dir 0 and 1 always equal in sample"),
+    F("Fixed_Dir_0 (x)", "bool", 153),
+    F("Fixed_Dir_1 (y)", "bool", 154),
     F("Fixed_Dir_2 (z)", "bool", 155),
     F("Fixed_Dir_3 (rx)", "bool", 156, "inf", note="dir 3 and 4 always equal in sample"),
     F("Fixed_Dir_4 (ry)", "bool", 157, "inf", note="dir 3 and 4 always equal in sample"),
@@ -249,9 +257,10 @@ ELEM += [
 ]
 for _k, _n in enumerate(["OffsetX1", "OffsetY1", "OffsetZ1", "OffsetX2", "OffsetY2", "OffsetZ2"]):
     ELEM.append(F(f"Project_Element_{_n}", "f8", 1805 + 8 * _k, "inf",
-                  note="all offsets are 0 in the sample"))
+                  note="all offsets are 0 in every sample"))
 for _k in range(6):
-    ELEM.append(F(f"Release_{_k}", "bool", 1853 + _k, "ok" if _k in (1, 3) else "inf"))
+    ELEM.append(F(f"Release_{_k}", "bool", 1853 + _k, "ok" if _k < 4 else "inf",
+                  note="" if _k < 4 else "never set in the samples"))
 ELEM += [
     F("Project_Element_Activation", "f8", 1859),
     F("Project_Element_Deactivation", "f8", 1867),
@@ -332,8 +341,8 @@ CONSTRAINT = [
     F("Constraint_Type", "enum", 0, enum=CONSTRAINT_TYPES),
     F("Master_Node", "wstr", 1, size=128),
     F("Diaphragm_Type", "enum", 129, enum=DIAPHRAGM_TYPES),
-    F("DOF_0", "bool", 130, "inf", note="DOF 0 and 1 always equal in sample"),
-    F("DOF_1", "bool", 131, "inf", note="DOF 0 and 1 always equal in sample"),
+    F("DOF_0", "bool", 130),
+    F("DOF_1", "bool", 131),
     F("DOF_2", "bool", 132),
     F("DOF_3", "bool", 133, "inf", note="DOF 3-5 always equal in sample"),
     F("DOF_4", "bool", 134, "inf", note="DOF 3-5 always equal in sample"),
@@ -356,3 +365,65 @@ LOAD = [
     F("Load_Value", "f8", 134),
     F("Curve_Name", "wstr", 142, size=128),
 ]
+
+
+# --------------------------------------------------------------------------
+# Block 3: sections.  Records follow each other; the record size depends on
+# the section type, so the block can only be walked while every type met so
+# far has a known size.
+SECTION_SIZES = {"rcrs": 25781, "rcars": 25709}
+SECTION = [
+    F("Name", "wstr", 0, size=128),
+    F("Type", "sstr", 128, size=17),
+    F("Material_ID0", "wstr", 145, size=128),
+    F("Material_ID1", "wstr", 273, size=128),
+    F("Material_ID2", "wstr", 401, size=128),
+    F("Dimension_ID0", "f8", 913),
+    F("Dimension_ID1", "f8", 921),
+    F("Dimension_ID2", "f8", 929),
+]
+# Section types drawn in the extruded view: Dimension_ID0 is the height,
+# measured along the element's section "height direction" (see
+# section_direction in reader.py), Dimension_ID1 the width.
+SECTION_SHAPES = {"rcrs": "rect", "rcars": "rect"}
+
+# Element orientation (verified on S52: 3,000+ wall rigid links end exactly at
+# +-height/2 along this direction, and slab strips / beams get their width
+# horizontal): the point at Project_Element_X1_orient minus node 2 is a unit
+# reference vector (+X for vertical members, +Z otherwise); the
+# "deg=<angle>" orientation rotates it about the element axis (node 1 -> 2).
+# The result is the direction of the section height.  The sign of the
+# rotation is not verified (it does not matter for symmetric sections).
+
+
+def height_direction(p1, p2, q, orient: str):
+    """Unit direction of the section height, and a note (None if undefined).
+
+    p1, p2: element end coordinates; q: the orientation point
+    (Project_Element_X1_orient...); orient: Project_Element_node1_orient.
+    """
+    ax = [b - a for a, b in zip(p1, p2)]
+    n = math.sqrt(sum(t * t for t in ax))
+    if n == 0:
+        return None, "zero-length element"
+    ax = [t / n for t in ax]
+    v = [a - b for a, b in zip(q, p2)]
+    dv = sum(x * y for x, y in zip(v, ax))
+    v = [a - ax[k] * dv for k, a in enumerate(v)]          # normal to the axis
+    nv = math.sqrt(sum(t * t for t in v))
+    if nv < 1e-9:
+        return None, "orientation point lies on the element axis"
+    v = [t / nv for t in v]
+    deg = 0.0
+    note = "orientation rule derived from the samples (see NOTES.md)"
+    if orient.startswith("deg="):
+        try:
+            deg = float(orient[4:])
+        except ValueError:
+            note = f"orientation {orient!r} not understood; angle 0 used"
+    else:
+        note = f"orientation {orient!r} is not an angle; the stored orientation point is used unrotated"
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    w = [ax[1] * v[2] - ax[2] * v[1], ax[2] * v[0] - ax[0] * v[2], ax[0] * v[1] - ax[1] * v[0]]
+    h = [c * a + s * b for a, b in zip(v, w)]
+    return tuple(0.0 if abs(t) < 1e-12 else t for t in h), note

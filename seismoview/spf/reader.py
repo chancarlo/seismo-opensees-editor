@@ -10,7 +10,7 @@ import struct
 import zipfile
 from dataclasses import dataclass
 
-from ..model import Model, row, section
+from ..model import Model, link, row, section, vec_text
 from . import layout as L
 
 STREAM_ENTRY = "SPF_fileStream.spf"
@@ -210,6 +210,7 @@ class SpfFile:
             self.elem_node_names.append(self._elem_nodes(o, self.elem_type[-1]))
         self.block_status[6] = "decoded"
 
+        self._parse_sections()
         self._parse_classes()
         self._parse_constraints()
         self._parse_loads()
@@ -236,6 +237,31 @@ class SpfFile:
                 break
             out.append(s)
         return out
+
+    def _parse_sections(self):
+        self.sections: dict[str, tuple[str, int]] = {}   # name -> (type, offset)
+        b = self.by_num.get(3)
+        if b is None:
+            return
+        o = b.data
+        for _ in range(self.project["NoSecs"]):
+            if o + 145 > b.end:
+                break
+            typ = L.sstr(self.data, o + 128, 17)
+            size = L.SECTION_SIZES.get(typ)
+            if size is None:
+                self.warnings.append(
+                    f"section type {typ!r} has a record layout that is not known yet; sections from "
+                    f"{L.wstr(self.data, o)!r} on are not decoded (no extruded shape for them)")
+                self.block_status[3] = f"partly decoded (unknown section type {typ})"
+                return
+            self.sections[L.wstr(self.data, o)] = (typ, o)
+            o += size
+        if o != b.end or len(self.sections) != self.project["NoSecs"]:
+            self.warnings.append("sections block size does not match its records; sections shown partially")
+            self.block_status[3] = "partly decoded (size mismatch)"
+        else:
+            self.block_status[3] = "partly decoded (name, type, materials, dimensions)"
 
     def _parse_classes(self):
         self.classes: dict[str, tuple[str, int]] = {}   # name -> (kind, offset)
@@ -293,6 +319,14 @@ class SpfFile:
         n = struct.unpack_from("<i", d, o + 136)[0]
         return L.wstr(d, o + 1, 128), [L.wstr(d, o + 140 + 128 * k, 128) for k in range(n)]
 
+    def elem_xyz(self, o: int, k: int) -> tuple:
+        return struct.unpack_from("<3d", self.data, o + L.ELEM_XYZ_OFF + 24 * k)
+
+    def section_direction(self, o: int):
+        """Direction of the section height of a 2-node element, and a status note."""
+        return L.height_direction(self.elem_xyz(o, 0), self.elem_xyz(o, 1),
+                                  struct.unpack_from("<3d", self.data, o + 1757), L.wstr(self.data, o + 1309))
+
     def class_layout(self, kind: str):
         for k, _cnt, size, lay in L.CLASS_KINDS:
             if k == kind:
@@ -331,6 +365,67 @@ def load_spf(path: str) -> Model:
     if len(idx) != len(f.node_names):
         m.warnings.append("duplicate node names found")
 
+    # ---- supports, constraints, loads, releases, offsets, extruded sections
+    for i, o in enumerate(f.node_off):
+        fx = d[o + 153:o + 159]
+        if any(fx):
+            m.supports.append((i, "".join("1" if b else "0" for b in fx)))
+    cons_ok = []
+    for o in f.constraints:
+        master, slaves = f.constraint_nodes(o)
+        t = d[o]
+        label = L.CONSTRAINT_TYPES.get(t, f"constraint type {t}")
+        mi = idx.get(master)
+        si = [idx[x] for x in slaves if x in idx]
+        if mi is None or len(si) != len(slaves):
+            m.warnings.append(f"constraint with master {master!r} names nodes that do not exist; not drawn")
+            continue
+        m.constraints.append((label, mi, si))
+        cons_ok.append(o)
+    loads_ok = []
+    for o in f.loads:
+        ni = idx.get(L.wstr(d, o + 1, 128))
+        if ni is None:
+            continue
+        dirn = d[o + 129]
+        cat = L.LOAD_CATEGORIES.get(d[o], f"load category {d[o]}")
+        typ = L.LOAD_TYPES.get(d[o + 133], f"load type {d[o + 133]}")
+        m.loads.append((ni, dirn if dirn in L.LOAD_DIRECTIONS else -1,
+                        struct.unpack_from("<d", d, o + 134)[0], f"{cat} ({typ})"))
+        loads_ok.append(o)
+    m.release_labels = [f"Release_{k}" for k in range(6)]
+    prof_cache: dict = {}
+    for i, o in enumerate(f.elem_off):
+        if len(m.elem_nodes[i]) != 2:
+            continue
+        rel = d[o + 1853:o + 1859]
+        if any(rel):
+            m.releases[i] = "".join("1" if b else "0" for b in rel)
+        off = struct.unpack_from("<6d", d, o + 1805)
+        if any(off):
+            m.end_offsets[i] = off
+        cls = f.classes.get(f.elem_class[i])
+        if not cls or cls[0] != "elfrm":
+            continue
+        sec = f.sections.get(L.wstr(d, cls[1] + 129))
+        if not sec or sec[0] not in L.SECTION_SHAPES:
+            continue
+        hdir, _note = f.section_direction(o)
+        if hdir is None:
+            continue
+        so = sec[1]
+        hh, bb = struct.unpack_from("<2d", d, so + 913)
+        if not (hh > 0 and bb > 0):
+            continue
+        p = m.add_profile({"shape": "rect", "h": hh, "b": bb, "label": L.wstr(d, so)}, prof_cache)
+        m.solid[i] = (p, hdir)
+    if m.end_offsets:
+        m.warnings.append(f"{len(m.end_offsets)} elements have non-zero end offsets; the offset fields are not "
+                          "verified yet (all samples have zero offsets), so they are drawn as unverified")
+    m.solid_note = ("Extruded shapes: section height along the element's orientation direction (rule derived "
+                    "from the samples), width across it. Only sections of type "
+                    + ", ".join(sorted(L.SECTION_SHAPES)) + " are drawn.")
+
     m.info = [
         row("File", path),
         row("Format", f"SeismoStruct .spf, Version {h['Version']} Release {h['Release']} "
@@ -340,6 +435,9 @@ def load_spf(path: str) -> Model:
         row("Element classes", len(f.classes)),
         row("Constraints", len(f.constraints)),
         row("Point loads", len(f.loads)),
+        row("Supported nodes", len(m.supports)),
+        row("Sections", len(f.sections)),
+        row("Extruded elements", len(m.solid)),
     ] + [row(k, v) for k, v in f.units.items()]
 
     # indexes built on first use
@@ -377,15 +475,21 @@ def load_spf(path: str) -> Model:
             for co, role in cons:
                 master, slaves = f.constraint_nodes(co)
                 ctype = L.decode(d, co, L.CONSTRAINT[0])
-                rows.append(row(f"{ctype} ({role})", f"master {master}, {len(slaves)} slave node(s)"))
+                r = row(f"{ctype} ({role})", f"master {master}, {len(slaves)} slave node(s)")
+                if co in cindex:
+                    r["link"] = ["constraint", cindex[co]]
+                rows.append(r)
             out.append(section(f"Constraints ({len(cons)})", rows))
         lds = n2l.get(name, [])
         if lds:
             rows = []
             for lo in lds:
                 vals = {r["k"]: r["v"] for r in L.field_rows(d, lo, L.LOAD)}
-                rows.append(row(f"{vals['Category']}", f"{vals['Load_Type']} {vals['Direction']} = "
-                                f"{vals['Load_Value']:g}" + (f"  curve {vals['Curve_Name']}" if vals['Curve_Name'] else "")))
+                r = row(f"{vals['Category']}", f"{vals['Load_Type']} {vals['Direction']} = "
+                        f"{vals['Load_Value']:g}" + (f"  curve {vals['Curve_Name']}" if vals['Curve_Name'] else ""))
+                if lo in lindex:
+                    r["link"] = ["load", lindex[lo]]
+                rows.append(r)
             out.append(section(f"Point loads ({len(lds)})", rows))
         out.append(section("Undecoded bytes", L.undecoded_rows(d, o, L.NODE_SIZE, L.NODE)))
         return out
@@ -414,8 +518,44 @@ def load_spf(path: str) -> Model:
             out.append(section("Element class: undecoded bytes", L.undecoded_rows(d, co, size, lay)))
         else:
             out.append(section("Element class", [row(cls, "class record not decoded", "raw")]))
+        if cls in f.classes and f.classes[cls][0] == "elfrm":
+            sname = L.wstr(d, f.classes[cls][1] + 129)
+            if sname in f.sections:
+                styp, so = f.sections[sname]
+                rows = L.field_rows(d, so, L.SECTION)
+                hdir, note = f.section_direction(o)
+                if hdir is not None:
+                    rows.append(row("height direction (derived)", vec_text(hdir), "inf", note))
+                if i not in m.solid:
+                    rows.append(row("extruded view", f"section type {styp} is not drawn as a solid yet", "raw"))
+                rows.append(row("other bytes", f"{L.SECTION_SIZES[styp] - 937} bytes of the section record "
+                                "are not decoded yet", "raw"))
+                out.append(section(f"Section {sname} ({styp})", rows))
+            else:
+                out.append(section("Section", [row(sname, "section record not decoded", "raw")]))
         out.append(section("Element: undecoded bytes", L.undecoded_rows(d, o, L.ELEM_SIZE, L.ELEM)))
         return out
+
+    cindex = {o: k for k, o in enumerate(cons_ok)}
+    lindex = {o: k for k, o in enumerate(loads_ok)}
+
+    def constraint_detail(k: int) -> list[dict]:
+        o = cons_ok[k]
+        _label, mi, si = m.constraints[k]
+        rows = L.field_rows(d, o, L.CONSTRAINT)
+        rows[1] = link(rows[1]["k"], rows[1]["v"], "node", mi, rows[1]["s"])
+        out = [section("Constraint", rows),
+               section(f"Slave nodes ({len(si)})", [link(f"slave {j + 1}", m.node_names[n], "node", n)
+                                                    for j, n in enumerate(si[:2000])])]
+        out.append(section("Undecoded bytes", L.undecoded_rows(d, o, L.CONSTRAINT_FIXED, L.CONSTRAINT)))
+        return out
+
+    def load_detail(k: int) -> list[dict]:
+        o = loads_ok[k]
+        rows = L.field_rows(d, o, L.LOAD)
+        rows[1] = link(rows[1]["k"], rows[1]["v"], "node", m.loads[k][0], rows[1]["s"])
+        return [section("Point load", rows),
+                section("Undecoded bytes", L.undecoded_rows(d, o, L.LOAD_SIZE, L.LOAD))]
 
     def blocks_table() -> list[dict]:
         rows = [row(f"Block {b.num}: {L.BLOCK_NAMES.get(b.num, '?')}",
@@ -458,11 +598,21 @@ def load_spf(path: str) -> Model:
                             + (f" ... ({len(slaves)})" if len(slaves) > 20 else "")))
         return [section(f"Constraints ({len(f.constraints)})", rows)]
 
+    def sections_table() -> list[dict]:
+        rows = []
+        for name, (typ, so) in f.sections.items():
+            hh, bb = struct.unpack_from("<2d", d, so + 913)
+            rows.append(row(name, f"{typ}  {hh:g} x {bb:g}"))
+        return [section(f"Sections ({len(rows)} of {f.project['NoSecs']} decoded)", rows)]
+
     m.node_detail = node_detail
     m.elem_detail = elem_detail
+    m.constraint_detail = constraint_detail
+    m.load_detail = load_detail
     m.extra_tables = {
         "File structure": blocks_table,
         "Project data": project_table,
+        "Sections": sections_table,
         "Element classes": classes_table,
         "Constraints": constraints_table,
     }

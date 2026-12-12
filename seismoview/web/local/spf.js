@@ -2,6 +2,7 @@
 // The record layout comes from layout.js, generated from the Python layout.
 import { L } from './layout.js';
 import { isZip, listZip, readEntry } from './zip.js';
+import { addProfile, fmtG, heightDirection, newOverlay, overlayGeo, SOLID_NOTE, vecText } from './overlay.js';
 
 export class SpfError extends Error {}
 const STREAM_ENTRY = 'SPF_fileStream.spf';
@@ -10,6 +11,7 @@ const td16 = new TextDecoder('utf-16le');
 
 const row = (k, v, s = 'ok', n = '') => (n ? { k, v, s, n } : { k, v, s });
 const section = (title, rows) => ({ title, rows });
+const link = (k, v, kind, i, s = 'ok') => ({ k, v, s, link: [kind, i] });
 
 // ------------------------------------------------------------------ primitives
 export function wstr(u8, off, width = 128) {
@@ -52,7 +54,8 @@ class Reader {
   fieldRows(base, fields, prefix = '') {
     const rows = [];
     for (const f of fields) {
-      const v = this.decode(base, f);
+      let v = this.decode(base, f);
+      if (typeof v === 'number' && !Number.isFinite(v)) v = Number.isNaN(v) ? 'nan' : v > 0 ? 'inf' : '-inf';   // as server.clean
       if (f.kind === 'enum' && typeof v === 'number') {
         rows.push(row(prefix + f.name, v, 'raw', `@${f.off} u1, value not yet mapped (known: ${JSON.stringify(f.enum)})`));
         continue;
@@ -231,7 +234,7 @@ export class SpfFile {
       this.elemNodeNames[i] = this.elemNodes(o, this.elemType[i]);
     }
     this.status[6] = 'decoded';
-    this.parseClasses(); this.parseConstraints(); this.parseLoads();
+    this.parseSections(); this.parseClasses(); this.parseConstraints(); this.parseLoads();
     for (const blk of this.blocks) if (!(blk.num in this.status)) this.status[blk.num] = 'raw (not decoded)';
   }
 
@@ -251,6 +254,37 @@ export class SpfFile {
       out.push(s);
     }
     return out;
+  }
+
+  parseSections() {
+    this.sections = new Map();
+    const b = this.byNum[3];
+    if (!b) return;
+    let o = b.data;
+    for (let k = 0; k < this.project.NoSecs; k++) {
+      if (o + 145 > b.end) break;
+      const typ = sstr(this.data, o + 128, 17);
+      const size = L.SECTION_SIZES[typ];
+      if (size === undefined) {
+        this.warnings.push(`section type '${typ}' has a record layout that is not known yet; sections from ` +
+          `'${wstr(this.data, o)}' on are not decoded (no extruded shape for them)`);
+        this.status[3] = `partly decoded (unknown section type ${typ})`;
+        return;
+      }
+      this.sections.set(wstr(this.data, o), [typ, o]);
+      o += size;
+    }
+    if (o !== b.end || this.sections.size !== this.project.NoSecs) {
+      this.warnings.push('sections block size does not match its records; sections shown partially');
+      this.status[3] = 'partly decoded (size mismatch)';
+    } else this.status[3] = 'partly decoded (name, type, materials, dimensions)';
+  }
+
+  elemXyz(o, k) { const b = o + L.ELEM_XYZ_OFF + 24 * k; return [this.r.f8(b), this.r.f8(b + 8), this.r.f8(b + 16)]; }
+
+  sectionDirection(o) {
+    return heightDirection(this.elemXyz(o, 0), this.elemXyz(o, 1),
+      [this.r.f8(o + 1757), this.r.f8(o + 1765), this.r.f8(o + 1773)], wstr(this.data, o + 1309));
   }
 
   parseClasses() {
@@ -334,11 +368,67 @@ export async function loadSpf(u8, name) {
   }
   if (missing) warnings.push(`${missing} element node references do not match any node name`);
 
+  // ---- supports, constraints, loads, releases, offsets, extruded sections (as reader.py)
+  const ov = newOverlay();
+  f.nodeOff.forEach((o, i) => {
+    const fx = d.subarray(o + 153, o + 159);
+    if (fx.some((b) => b)) ov.supports.push([i, Array.from(fx, (b) => (b ? '1' : '0')).join('')]);
+  });
+  const consOk = [];
+  for (const o of f.constraints) {
+    const [master, slaves] = f.constraintNodes(o);
+    const t = d[o];
+    const label = L.CONSTRAINT_TYPES[t] ?? `constraint type ${t}`;
+    const mi = idx.get(master);
+    const si = slaves.filter((x) => idx.has(x)).map((x) => idx.get(x));
+    if (mi === undefined || si.length !== slaves.length) {
+      warnings.push(`constraint with master '${master}' names nodes that do not exist; not drawn`);
+      continue;
+    }
+    ov.constraints.push([label, mi, si]);
+    consOk.push(o);
+  }
+  const loadsOk = [];
+  for (const o of f.loads) {
+    const ni = idx.get(wstr(d, o + 1, 128));
+    if (ni === undefined) continue;
+    const dirn = d[o + 129];
+    const cat = L.LOAD_CATEGORIES[d[o]] ?? `load category ${d[o]}`;
+    const typ = L.LOAD_TYPES[d[o + 133]] ?? `load type ${d[o + 133]}`;
+    ov.loads.push([ni, dirn in L.LOAD_DIRECTIONS ? dirn : -1, r.f8(o + 134), `${cat} (${typ})`]);
+    loadsOk.push(o);
+  }
+  ov.releaseLabels = [0, 1, 2, 3, 4, 5].map((k) => `Release_${k}`);
+  f.elemOff.forEach((o, i) => {
+    if (elemNodes[i].length !== 2) return;
+    const rel = d.subarray(o + 1853, o + 1859);
+    if (rel.some((b) => b)) ov.releases.set(i, Array.from(rel, (b) => (b ? '1' : '0')).join(''));
+    const off = [0, 1, 2, 3, 4, 5].map((k) => r.f8(o + 1805 + 8 * k));
+    if (off.some((x) => x)) ov.endOffsets.set(i, off);
+    const cls = f.classes.get(f.elemClass[i]);
+    if (!cls || cls[0] !== 'elfrm') return;
+    const sec = f.sections.get(wstr(d, cls[1] + 129));
+    if (!sec || !(sec[0] in L.SECTION_SHAPES)) return;
+    const [hdir] = f.sectionDirection(o);
+    if (!hdir) return;
+    const hh = r.f8(sec[1] + 913), bb = r.f8(sec[1] + 921);
+    if (!(hh > 0 && bb > 0)) return;
+    ov.solid.set(i, [addProfile(ov, { shape: 'rect', h: hh, b: bb, label: wstr(d, sec[1]) }), hdir]);
+  });
+  if (ov.endOffsets.size) {
+    warnings.push(`${ov.endOffsets.size} elements have non-zero end offsets; the offset fields are not ` +
+      'verified yet (all samples have zero offsets), so they are drawn as unverified');
+  }
+  ov.solidNote = SOLID_NOTE(L.SECTION_SHAPES);
+  const cindex = new Map(consOk.map((o, k) => [o, k]));
+  const lindex = new Map(loadsOk.map((o, k) => [o, k]));
+
   const info = [
     row('File', name),
     row('Format', `SeismoStruct .spf, Version ${h.Version} Release ${h.Release} Build ${h.Build} (Version_No ${h.Version_No})`),
     row('Nodes', f.nodeNames.length), row('Elements', f.elemNames.length),
     row('Element classes', f.classes.size), row('Constraints', f.constraints.length), row('Point loads', f.loads.length),
+    row('Supported nodes', ov.supports.length), row('Sections', f.sections.size), row('Extruded elements', ov.solid.size),
     ...Object.entries(f.units).map(([k, v]) => row(k, v)),
   ];
 
@@ -368,14 +458,18 @@ export async function loadSpf(u8, name) {
     if (cons.length) {
       out.push(section(`Constraints (${cons.length})`, cons.map(([co, role]) => {
         const [master, slaves] = f.constraintNodes(co);
-        return row(`${r.decode(co, L.CONSTRAINT[0])} (${role})`, `master ${master}, ${slaves.length} slave node(s)`);
+        const x = row(`${r.decode(co, L.CONSTRAINT[0])} (${role})`, `master ${master}, ${slaves.length} slave node(s)`);
+        if (cindex.has(co)) x.link = ['constraint', cindex.get(co)];
+        return x;
       })));
     }
     const lds = n2l.get(name) || [];
     if (lds.length) {
       out.push(section(`Point loads (${lds.length})`, lds.map((lo) => {
         const v = Object.fromEntries(r.fieldRows(lo, L.LOAD).map((x) => [x.k, x.v]));
-        return row(String(v.Category), `${v.Load_Type} ${v.Direction} = ${v.Load_Value}` + (v.Curve_Name ? `  curve ${v.Curve_Name}` : ''));
+        const x = row(String(v.Category), `${v.Load_Type} ${v.Direction} = ${fmtG(v.Load_Value)}` + (v.Curve_Name ? `  curve ${v.Curve_Name}` : ''));
+        if (lindex.has(lo)) x.link = ['load', lindex.get(lo)];
+        return x;
       })));
     }
     out.push(section('Undecoded bytes', r.undecodedRows(o, L.NODE_SIZE, L.NODE)));
@@ -407,8 +501,39 @@ export async function loadSpf(u8, name) {
     } else {
       out.push(section('Element class', [row(cls, 'class record not decoded', 'raw')]));
     }
+    if (f.classes.has(cls) && f.classes.get(cls)[0] === 'elfrm') {
+      const sname = wstr(d, f.classes.get(cls)[1] + 129);
+      if (f.sections.has(sname)) {
+        const [styp, so] = f.sections.get(sname);
+        const rows = r.fieldRows(so, L.SECTION);
+        const [hdir, note] = f.sectionDirection(o);
+        if (hdir) rows.push(row('height direction (derived)', vecText(hdir), 'inf', note));
+        if (!ov.solid.has(i)) rows.push(row('extruded view', `section type ${styp} is not drawn as a solid yet`, 'raw'));
+        rows.push(row('other bytes', `${L.SECTION_SIZES[styp] - 937} bytes of the section record are not decoded yet`, 'raw'));
+        out.push(section(`Section ${sname} (${styp})`, rows));
+      } else {
+        out.push(section('Section', [row(sname, 'section record not decoded', 'raw')]));
+      }
+    }
     out.push(section('Element: undecoded bytes', r.undecodedRows(o, L.ELEM_SIZE, L.ELEM)));
     return out;
+  }
+
+  function constraintDetail(k) {
+    const o = consOk[k];
+    const [, mi, si] = ov.constraints[k];
+    const rows = r.fieldRows(o, L.CONSTRAINT);
+    rows[1] = link(rows[1].k, rows[1].v, 'node', mi, rows[1].s);
+    return [section('Constraint', rows),
+      section(`Slave nodes (${si.length})`, si.slice(0, 2000).map((n, j) => link(`slave ${j + 1}`, f.nodeNames[n], 'node', n))),
+      section('Undecoded bytes', r.undecodedRows(o, L.CONSTRAINT_FIXED, L.CONSTRAINT))];
+  }
+
+  function loadDetail(k) {
+    const o = loadsOk[k];
+    const rows = r.fieldRows(o, L.LOAD);
+    rows[1] = link(rows[1].k, rows[1].v, 'node', ov.loads[k][0], rows[1].s);
+    return [section('Point load', rows), section('Undecoded bytes', r.undecodedRows(o, L.LOAD_SIZE, L.LOAD))];
   }
 
   const tables = {
@@ -429,6 +554,8 @@ export async function loadSpf(u8, name) {
       return [section('Project data (block 0)', r.fieldRows(b0.data, L.PROJECT)),
         section('Other non-zero int32 values in block 0', raw)];
     },
+    'Sections': () => [section(`Sections (${f.sections.size} of ${f.project.NoSecs} decoded)`,
+      Array.from(f.sections, ([name, [typ, so]]) => row(name, `${typ}  ${fmtG(r.f8(so + 913))} x ${fmtG(r.f8(so + 921))}`)))],
     'Element classes': () => [section(`Element classes (${f.classes.size})`, Array.from(f.classes, ([name, [kind, co]]) =>
       row(name, kind === 'elfrm' ? `elfrm, section ${wstr(d, co + 129, 128)}` : kind)))],
     'Constraints': () => [section(`Constraints (${f.constraints.length})`, f.constraints.slice(0, 5000).map((o) => {
@@ -449,8 +576,9 @@ export async function loadSpf(u8, name) {
       kind: 'spf', path: name, ndm: 3, up: 'z', info, warnings, log: '', tables: Object.keys(tables),
       nodes: { names: f.nodeNames, xyz: f.coords },
       elements: { names: f.elemNames, type: etype, types: typeLabels, offsets, conn },
+      ...overlayGeo(ov),
     },
-    details: (kind, i) => (kind === 'node' ? nodeDetail(i) : elemDetail(i)),
+    details: (kind, i) => ({ node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind])(i),
     table: (t) => tables[t](),
     _file: f, _elemNodes: elemNodes,
   };

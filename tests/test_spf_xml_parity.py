@@ -9,6 +9,7 @@ tests are skipped when no pair is present.
 from __future__ import annotations
 
 import os
+import math
 import re
 import struct
 from pathlib import Path
@@ -100,10 +101,22 @@ def test_header(pair):
     assert spf.header["VerifyProgramID"] == x.program["VerifyProgramID"]
 
 
+def states_differ(spf, x) -> bool:
+    """True when the .spf and the .xml were saved from different model states.
+
+    Seen in the probe pairs: the .spf has Analysis_Type 5 and no point loads,
+    the .xml Analysis_Type 1 with time-history loads.  Point loads cannot be
+    compared then.
+    """
+    return not same(spf.project["Analysis_Type"], x.project["Analysis_Type"])
+
+
 def test_project_counts(pair):
     spf, x = pair
+    skip = {"Analysis_Type", "NoLod"} if states_differ(spf, x) else set()
     for k, v in spf.project.items():
-        assert same(v, x.project[k]), k
+        if k not in skip:
+            assert same(v, x.project[k]), k
 
 
 def test_units(pair):
@@ -210,8 +223,59 @@ def test_constraints(pair):
 
 def test_point_loads(pair):
     spf, x = pair
+    if states_differ(spf, x):
+        pytest.skip("the .spf and .xml were saved with different analysis types (and load sets)")
     assert len(spf.loads) == len(x.loads)
     errors: list = []
     for i, (o, xl) in enumerate(zip(spf.loads, x.loads)):
         check_fields(spf.data, o, L.LOAD, xl, lambda n: n, f"load {i}", errors)
     assert_no_errors(errors, "load")
+
+
+def test_sections(pair):
+    spf, x = pair
+    assert len(spf.sections) == len(x.sections), spf.block_status.get(3)
+    errors: list = []
+    for (name, (typ, o)), xs in zip(spf.sections.items(), x.sections):
+        assert name == xs["Name"]
+        check_fields(spf.data, o, L.SECTION, xs,
+                     lambda n: ("Sections_Materials/" + n if n.startswith("Material_") else
+                                "Section_Dimensions/" + n if n.startswith("Dimension_") else n),
+                     f"section {name}", errors)
+    assert_no_errors(errors, "section")
+
+
+def test_section_orientation_matches_xml_orient_point(pair):
+    """The reference vector is node 2 -> orientation point, as in the XML."""
+    spf, x = pair
+    for i, (o, xe) in enumerate(zip(spf.elem_off, x.elements)):
+        if spf.elem_type[i] != 4:
+            continue
+        q = [float(xe[f"Project_Element_{a}1_orient"]) for a in "XYZ"]
+        p2 = [float(xe[f"Project_Element_{a}2"]) for a in "XYZ"]
+        v = [a - b for a, b in zip(q, p2)]
+        h, _ = spf.section_direction(o)
+        deg = float(xe["Project_Element_node1_orient"][4:])
+        dot = sum(a * b for a, b in zip(h, v)) / max(1e-12, sum(t * t for t in v) ** 0.5)
+        assert abs(dot - math.cos(math.radians(deg))) < 1e-3, (i, deg, h, v)
+
+
+@pytest.mark.parametrize("pair_paths", PAIRS, ids=lambda p: p[0].stem)
+def test_viewer_overlays_same_from_spf_and_xml(pair_paths):
+    """Supports, constraints, loads, releases and extruded shapes drawn from the
+    .spf must equal those drawn from the XML of the same model."""
+    from seismoview.spf import load_spf
+    spf_path, xml_path = pair_paths
+    a, b = load_spf(str(spf_path)), ssxml.load_ssxml(str(xml_path))
+    assert a.supports == b.supports
+    assert a.constraints == b.constraints
+    assert a.releases == b.releases
+    assert a.end_offsets == b.end_offsets
+    assert a.solid.keys() == b.solid.keys()
+    for k, (pa, da) in a.solid.items():
+        pb, db = b.solid[k]
+        assert max(abs(x - y) for x, y in zip(da, db)) < 1e-3, k
+        for dim in ("h", "b"):
+            assert abs(a.profiles[pa][dim] - b.profiles[pb][dim]) <= 1e-3 * max(1, b.profiles[pb][dim]), k
+    if not states_differ(SpfFile(str(spf_path)), ssxml.parse(str(xml_path))):
+        assert [(n, d, c) for n, d, _, c in a.loads] == [(n, d, c) for n, d, _, c in b.loads]

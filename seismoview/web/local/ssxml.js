@@ -1,7 +1,13 @@
 // Browser port of seismoview/ssxml.py: SeismoStruct XML export reader.
 
-const row = (k, v, s = 'ok') => ({ k, v, s });
+import { L } from './layout.js';
+import { addProfile, heightDirection, newOverlay, overlayGeo, SOLID_NOTE, vecText } from './overlay.js';
+
+const row = (k, v, s = 'ok', n = '') => (n ? { k, v, s, n } : { k, v, s });
 const section = (title, rows) => ({ title, rows });
+const link = (k, v, kind, i, s = 'ok') => ({ k, v, s, link: [kind, i] });
+const num = (x, k) => { const v = Number(x[k] ?? '0'); return Number.isNaN(v) ? 0 : v; };
+const DIRS = Object.fromEntries(Object.entries(L.LOAD_DIRECTIONS).map(([k, v]) => [v, +k]));
 
 function flat(e) {
   const out = {};
@@ -39,6 +45,7 @@ export function loadSsxml(text, name) {
     return fl;
   });
   const loads = list('Point_Loads').map(flat);
+  const sections = list('Sections').map(flat);
 
   const nodeNames = nodes.map((n) => n.Node_Name || '');
   const xyz = new Float64Array(nodes.length * 3);
@@ -57,11 +64,59 @@ export function loadSsxml(text, name) {
     elemNodes.push(ids);
   }
   const warnings = missing ? [`${missing} element node references do not match any node name`] : [];
+
+  // ---- supports, constraints, loads, releases, offsets, extruded sections (as ssxml.py)
+  const ov = newOverlay();
+  nodes.forEach((n, i) => {
+    const fx = [0, 1, 2, 3, 4, 5].map((k) => n[`Fixed_Directions/Is_Fixed_Dir_${k}`] === 'true');
+    if (fx.some(Boolean)) ov.supports.push([i, fx.map((b) => (b ? '1' : '0')).join('')]);
+  });
+  const consSrc = [];
+  constraints.forEach((c, k) => {
+    const mi = idx.get(c.Master_Node ?? '');
+    const si = c._slaves.filter((x) => idx.has(x)).map((x) => idx.get(x));
+    if (mi === undefined || si.length !== c._slaves.length) {
+      warnings.push(`constraint with master '${c.Master_Node}' names nodes that do not exist; not drawn`);
+      return;
+    }
+    c._k = ov.constraints.length;
+    ov.constraints.push([c.Constraint_Type ?? '?', mi, si]);
+    consSrc.push(k);
+  });
+  const loadSrc = [];
+  loads.forEach((l, k) => {
+    const ni = idx.get(l.Node ?? '');
+    if (ni === undefined) return;
+    l._k = ov.loads.length;
+    ov.loads.push([ni, DIRS[l.Direction ?? ''] ?? -1, num(l, 'Load_Value'), `${l.Category ?? '?'} (${l.Load_Type ?? '?'})`]);
+    loadSrc.push(k);
+  });
+  ov.releaseLabels = [0, 1, 2, 3, 4, 5].map((k) => `Release_${k}`);
+  const secs = new Map(sections.map((x) => [x.Name ?? '', x]));
+  elements.forEach((e, i) => {
+    if (elemNodes[i].length !== 2) return;
+    const rel = [0, 1, 2, 3, 4, 5].map((k) => e[`ElementReleases/Release_${k}`] === 'true');
+    if (rel.some(Boolean)) ov.releases.set(i, rel.map((b) => (b ? '1' : '0')).join(''));
+    const off = ['1', '2'].flatMap((n) => ['X', 'Y', 'Z'].map((a) => num(e, `Project_Element_Offset${a}${n}`)));
+    if (off.some((x) => x)) ov.endOffsets.set(i, off);
+    const cls = classes.get(e.Project_Element_class ?? '');
+    if (!cls || cls[0] !== 'elfrm') return;
+    const sec = secs.get(cls[1].Section ?? '');
+    if (!sec || !((sec.Type ?? '') in L.SECTION_SHAPES)) return;
+    const hh = num(sec, 'Section_Dimensions/Dimension_ID0'), bb = num(sec, 'Section_Dimensions/Dimension_ID1');
+    if (!(hh > 0 && bb > 0)) return;
+    const pts = ['1', '2', '1_orient'].map((n) => ['X', 'Y', 'Z'].map((a) => num(e, `Project_Element_${a}${n}`)));
+    const [hdir] = heightDirection(pts[0], pts[1], pts[2], e.Project_Element_node1_orient ?? '');
+    if (!hdir) return;
+    ov.solid.set(i, [addProfile(ov, { shape: 'rect', h: hh, b: bb, label: sec.Name ?? '' }), hdir]);
+  });
+  ov.solidNote = SOLID_NOTE(L.SECTION_SHAPES);
   const info = [
     row('File', name),
     row('Format', `SeismoStruct XML, Version ${program.Version} Release ${program.Release} Build ${program.Build} (Version_No ${program.Version_No})`),
     row('Nodes', nodeNames.length), row('Elements', elemNames.length), row('Element classes', classes.size),
     row('Constraints', constraints.length), row('Point loads', loads.length),
+    row('Supported nodes', ov.supports.length), row('Sections', sections.length), row('Extruded elements', ov.solid.size),
     ...Object.entries(units).map(([k, v]) => row(k, v)),
   ];
 
@@ -83,11 +138,17 @@ export function loadSsxml(text, name) {
     const els = n2e.get(i) || [];
     out.push(section(`Connected elements (${els.length})`, els.slice(0, 200).map((e) => row(elemNames[e], elemTypes[e]))));
     const cons = n2c.get(nm) || [];
-    if (cons.length) out.push(section(`Constraints (${cons.length})`, cons.map(([c, role]) =>
-      row(`${c.Constraint_Type} (${role})`, `master ${c.Master_Node}, ${c._slaves.length} slave node(s)`))));
+    if (cons.length) out.push(section(`Constraints (${cons.length})`, cons.map(([c, role]) => {
+      const x = row(`${c.Constraint_Type} (${role})`, `master ${c.Master_Node}, ${c._slaves.length} slave node(s)`);
+      if (c._k !== undefined) x.link = ['constraint', c._k];
+      return x;
+    })));
     const lds = n2l.get(nm) || [];
-    if (lds.length) out.push(section(`Point loads (${lds.length})`, lds.map((l) =>
-      row(l.Category || '', `${l.Load_Type} ${l.Direction} = ${l.Load_Value}` + (l.Curve_Name ? `  curve ${l.Curve_Name}` : '')))));
+    if (lds.length) out.push(section(`Point loads (${lds.length})`, lds.map((l) => {
+      const x = row(l.Category || '', `${l.Load_Type} ${l.Direction} = ${l.Load_Value}` + (l.Curve_Name ? `  curve ${l.Curve_Name}` : ''));
+      if (l._k !== undefined) x.link = ['load', l._k];
+      return x;
+    })));
     return out;
   }
   function elemDetail(i) {
@@ -97,10 +158,37 @@ export function loadSsxml(text, name) {
     if (classes.has(cls)) {
       const [kind, fl] = classes.get(cls);
       out.push(section(`Element class ${cls} (${kind})`, Object.entries(fl).map(([k, v]) => row(k, v))));
+      const sec = secs.get(fl.Section ?? '');
+      if (sec !== undefined) {
+        const rows = Object.entries(sec).filter(([k]) => !k.startsWith('Reinforcement_Patterns/') &&
+          !k.startsWith('Transverse_Reinforcement/')).map(([k, v]) => row(k, v));
+        if (ov.solid.has(i)) {
+          rows.push(row('height direction (derived)', vecText(ov.solid.get(i)[1]), 'inf',
+            'orientation rule derived from the samples (see NOTES.md)'));
+        }
+        out.push(section(`Section ${fl.Section}`, rows));
+      }
     }
     return out;
   }
+
+  function constraintDetail(k) {
+    const c = constraints[consSrc[k]];
+    const [, mi, si] = ov.constraints[k];
+    const rows = Object.entries(c).filter(([kk]) => !kk.startsWith('_') && !kk.startsWith('Slave_Nodes/'))
+      .map(([kk, v]) => (kk === 'Master_Node' ? link(kk, v, 'node', mi) : row(kk, v)));
+    return [section('Constraint', rows),
+      section(`Slave nodes (${si.length})`, si.slice(0, 2000).map((n, j) => link(`slave ${j + 1}`, nodeNames[n], 'node', n)))];
+  }
+
+  function loadDetail(k) {
+    const l = loads[loadSrc[k]];
+    return [section('Point load', Object.entries(l).filter(([kk]) => !kk.startsWith('_'))
+      .map(([kk, v]) => (kk === 'Node' ? link(kk, v, 'node', ov.loads[k][0]) : row(kk, v))))];
+  }
   const tables = {
+    'Sections': () => [section(`Sections (${sections.length})`, sections.map((x) => row(x.Name ?? '',
+      `${x.Type}  ` + Object.entries(x).filter(([k]) => k.startsWith('Section_Dimensions/')).map(([, v]) => v).join(' x '))))],
     'Project data': () => [section('Program', Object.entries(program).map(([k, v]) => row(k, v))),
       section('Project data', Object.entries(project).map(([k, v]) => row(k, v)))],
   };
@@ -112,8 +200,9 @@ export function loadSsxml(text, name) {
     geo: {
       kind: 'ssxml', path: name, ndm: 3, up: 'z', info, warnings, log: '', tables: Object.keys(tables),
       nodes: { names: nodeNames, xyz }, elements: { names: elemNames, type: etype, types: typeLabels, offsets, conn },
+      ...overlayGeo(ov),
     },
-    details: (kind, i) => (kind === 'node' ? nodeDetail(i) : elemDetail(i)),
+    details: (kind, i) => ({ node: nodeDetail, element: elemDetail, constraint: constraintDetail, load: loadDetail }[kind])(i),
     table: (t) => tables[t](),
   };
 }
