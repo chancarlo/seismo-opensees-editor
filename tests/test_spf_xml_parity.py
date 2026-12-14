@@ -93,10 +93,24 @@ def assert_no_errors(errors: list, what: str):
 
 
 # ------------------------------------------------------------------ tests
+# Values that really differ between the two files of a pair (checked in the raw
+# bytes), keyed by the .spf file name: (value in the .spf, value in the .xml).
+# S78_TH_base: the .spf was saved by Build 5, the XML says Build 2, and the
+# .spf stores the weight unit as "KN/m3".
+KNOWN_DIFFERENCES = {
+    "S78_TH_base": {"Build": ("5", "2"), "Weight_Unit": ("KN/m3", "kN/m3")},
+}
+
+
+def known_difference(spf, key, a, b) -> bool:
+    d = KNOWN_DIFFERENCES.get(Path(spf.path).stem, {})
+    return key in d and (str(a), str(b)) == d[key]
+
+
 def test_header(pair):
     spf, x = pair
     for k in ("Version", "Release", "Build", "Version_No"):
-        assert str(spf.header[k]) == x.program[k]
+        assert str(spf.header[k]) == x.program[k] or known_difference(spf, k, spf.header[k], x.program[k]), k
     assert spf.header["Program_ID"] == x.program["Program_ID"]
     assert spf.header["VerifyProgramID"] == x.program["VerifyProgramID"]
 
@@ -122,7 +136,7 @@ def test_project_counts(pair):
 def test_units(pair):
     spf, x = pair
     for k, v in spf.units.items():
-        assert same(v, x.units[k]), k
+        assert same(v, x.units[k]) or known_difference(spf, k, v, x.units[k]), k
 
 
 def test_blocks_are_contiguous(pair):

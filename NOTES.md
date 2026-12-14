@@ -18,7 +18,7 @@ Done (minimal first version):
   (https://claude.ai/artifact/TPFWjaCF7zJmCb4z1BJG3k, slug d5a8e96e-6e6e-4bf6-8c4e-b30904df70c3).
   Republish after changes with publish_files (slug + base_version). `tests/test_js_parser.py` checks the
   JS parser against the Python reader (needs node). `.py` scripts cannot run in the page.
-- Tests: 82 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
+- Tests: 95 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
   three pairs (S52: 13,160 nodes, 18,154 elements, 722 classes, 2,459 constraints, 9,779 loads, 549
   sections: every decoded field matches), JS↔Python parity for `.spf` (node) and `.xml` (headless Chromium).
 - Second round (user: "all elements viewable including points, links, mass, loads; extruded view; releases,
@@ -83,6 +83,28 @@ Done (minimal first version):
     when present, on S52: no console errors; levels, plan, elevation, selection, isolate/hide/back, range,
     definitions, checks, labels and the prefix dialog work.
 
+- Portable Windows program (user chose "Option A"): `launcher/` (Go, standard library only) embeds the
+  browser-only viewer (the artifact files, copied to `launcher/web/` by `tools/build_exe.py`, git-ignored) and
+  builds as `dist/SeismoView.exe` (~9 MB, `-H windowsgui`: no console; icon and version details from
+  `launcher/icon.png` via go-winres, optional). Design:
+  - serves on 127.0.0.1, port 47830 (fixed so the page origin, and with it the browser's saved levels and
+    prefixes, stays the same between runs; the next 9 ports are tried when another program holds it);
+  - a model named on the command line (drag onto the .exe, "Open with") is registered as `/?f=<id>`; the page
+    gets `window.SEISMOVIEW_EXE = {live, open: {url, name}}` injected before `</head>`, fetches
+    `/api/file/<id>?t=<token>` (random token per run) and parses it in the page as a dropped file would be;
+  - a second start finds the running copy (`GET /api/hello`), hands its files over (`POST /api/open`, needs
+    header `X-SeismoView: open`, which another site's page cannot send without a CORS preflight), opens the
+    windows and ends;
+  - every request must have Host 127.0.0.1:<port> or localhost:<port> (DNS rebinding); `Cache-Control:
+    no-store`; content types from its own table (the Windows registry can map .js to text/plain);
+  - each page holds an EventSource on `/api/live`; the program ends 5 s after the last one closes (a reload
+    reconnects within 1 s), or 2 minutes after start if no page ever connects;
+  - windows: `msedge.exe --app=<url>` (Program Files (x86), Program Files, LocalAppData), then Chrome, then
+    `rundll32 url.dll,FileProtocolHandler`; errors and `--version` go to a message box.
+  The Linux build of the same code is tested by `tests/test_launcher.py` + `tests/exe_smoke.cjs` (serving,
+  hand-over, refusals, ending, model files unchanged). The Windows .exe itself has not been run here: Wine 9.0
+  crashes at start in this container. First confirmation on Windows is up to the user.
+
 Performance: S52 (57 MB stream) loads in ~0.5 s; a synthetic 15k-node/25k-element model loads in
 ~0.4 s; the browser builds the scene in ~60 ms (one draw call per layer, screen-space CPU picking).
 
@@ -111,6 +133,18 @@ Pairs received: `S52_full_TH.spf` + `S52_full_TH.xml.zip` (Version_No 102), `pro
 they were saved from different model states, so `test_point_loads` and the NoLod/Analysis_Type checks skip
 for them (`states_differ` in the parity test). Everything else matches, which verified: format 101 = 102
 layout, Fixed_Dir_0/1, DOF_0/1, Release_0..3, sections (type rcars, record 25,709 bytes).
+
+`S78_TH_base.spf` + `S78_TH_base.zip` (the XML zipped): the `.spf` was saved by Version 2027 Release 1
+**Build 5** (Version_No 102), the XML says Build 2. The layout is the same as Build 2: every decoded field
+matches the XML (16,861 nodes, 27,368 elements: 23,716 elfrm, 3,618 linLink, 34 lmass; 2,279 classes; 2,045
+sections; 3 materials; 10,037 point loads; 114 supported nodes; 2 elements with releases; no constraints) except
+two values that really differ in the files: Build (5 vs 2) and Weight_Unit (`.spf` stores `KN/m3`, the XML
+`kN/m3`); `KNOWN_DIFFERENCES` in `tests/test_spf_xml_parity.py` lists them. The orientation rule holds for
+all 23,716 elfrm (+X reference for vertical members, +Z otherwise; deg 0/90/180/270 and 2 at deg=0.0003).
+Without diaphragms the viewer takes the levels from the 34 floor masses (Base -2 m, L1 2 m, L2 7 m, ...,
+137 m). Element names `LVT*` (1,468) and `LCS*` (974), both linLink, match no prefix in the user's table:
+what they stand for is not known yet (ask the user); the viewer shows them as Link (guessed).
+Project_Element_X2/Y2/Z2_orient hold garbage here too (e.g. -6.1e19), shown as stored.
 
 The pairs are NOT committed
 (`tests/data/pairs/` is git-ignored: the user's models are private). Ask the user to upload pairs again

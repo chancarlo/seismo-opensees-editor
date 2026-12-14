@@ -5,3 +5,5 @@ __pycache__/
 # Private model files used for .spf/.xml parity tests: never commit
 tests/data/pairs/
 dist/
+launcher/web/
+launcher/rsrc_windows_*.syso

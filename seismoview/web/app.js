@@ -2777,6 +2777,25 @@ if (LOCAL) {
   $('drop-hint')?.querySelector('button')?.addEventListener('click', () => $('file-input').click());
 }
 
+// Portable Windows app (launcher/): the launcher serves this page, may hand it a
+// model to open (window.SEISMOVIEW_EXE.open), and keeps running while a page
+// holds its /api/live stream open.
+const EXE = window.SEISMOVIEW_EXE || null;
+async function loadExeFile({ url, name }) {
+  $('busy').hidden = false;
+  $('busy-text').textContent = `Reading ${name}…`;
+  try {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`${name}: ${(await r.text()).trim() || r.status}`);
+    await loadLocalFile(new File([await r.blob()], name));
+  } catch (e) {
+    $('busy').hidden = true;
+    $('props-title').textContent = 'Could not open file';
+    $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
+    status('Open failed: ' + name);
+  }
+}
+
 // ------------------------------------------------------------------ toolbar, panels & keys
 for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => setView(b.dataset.view);
 for (const b of document.querySelectorAll('#proj-btns button')) b.onclick = () => setProjection(b.dataset.proj);
@@ -2873,7 +2892,13 @@ $('color-by').value = colorBy;
 makeControls();
 requestRender();
 (async () => {
-  if (LOCAL) return;
+  if (LOCAL) {
+    if (EXE) {
+      new EventSource(EXE.live);
+      if (EXE.open) await loadExeFile(EXE.open);
+    }
+    return;
+  }
   try {
     const st = await api('/api/state');
     browsePath = st.start_dir;

@@ -37,6 +37,33 @@ server (OpenSeesPy scripts are not supported there). `python tools/build_artifac
 `dist/artifact/`, which any static web server can serve. After changing `seismoview/spf/layout.py`, run
 `python tools/export_layout_js.py` to regenerate the JavaScript copy of the layout.
 
+## Portable Windows program (SeismoView.exe)
+
+`SeismoView.exe` is one file of about 9 MB: no installation, no administrator rights, no Python. It holds
+the browser-only viewer (`.spf` and `.xml`; not OpenSeesPy `.py`) and shows it in an app window.
+
+- Open a model: drag a `.spf`, `.xml` or zipped `.xml` file onto `SeismoView.exe`; or right-click the model,
+  **Open with**, choose `SeismoView.exe` (tick "Always use this app" to open models with a double-click); or
+  start the program and choose a file; or drop a file on its window.
+- The window is Microsoft Edge in app mode (no address bar or tabs); Chrome if there is no Edge, else the
+  default browser.
+- The program serves the page on `127.0.0.1` only (other computers cannot reach it, and Windows Firewall
+  does not ask), opens the model read-only and writes no files. Edited levels and the member type prefixes are
+  kept by the browser, as in the web version.
+- Opening another model while it runs opens another window of the same program. It ends a few seconds after
+  its last window is closed.
+- The program is not signed: the first time, Windows may show "Windows protected your PC". Click
+  **More info**, then **Run anyway**.
+- Options (from a command prompt or a shortcut): `--port N` (default 47830; the next 9 are tried if it is
+  taken by another program; the saved levels and prefixes belong to the port), `--version`.
+
+Build it with Go 1.22+ (on any system; the icon and version details need
+`go install github.com/tc-hib/go-winres@v0.3.3`):
+
+```bash
+python tools/build_exe.py
+```
+
 ## Use
 
 The page has three columns: the left panel (tabs **Display**, **Levels**, **Select**, **Definitions**,
@@ -159,4 +186,5 @@ python -m pytest
 
 `tests/test_analysis.py` (member types, levels, grids, checks, cut faces) and `tests/test_viewer_ui.py` (the
 page driven in headless Chromium by `tests/ui_smoke.cjs`) need `node`; the UI test also needs Playwright with
-Chromium, and both skip when these are missing.
+Chromium, and both skip when these are missing. `tests/test_launcher.py` builds the portable program for the
+system the tests run on (needs Go) and drives it with `tests/exe_smoke.cjs`.

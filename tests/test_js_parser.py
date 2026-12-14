@@ -43,7 +43,14 @@ def strip(sections):
     for s in sections:
         rows = [] if s["title"].startswith("Point loads") else [(r["k"], r["v"], r["s"]) for r in s["rows"]]
         out.append((s["title"], rows))
-    return json.loads(json.dumps(out))
+    return json.loads(json.dumps(out), parse_int=_num)
+
+
+def _num(text):
+    """JSON integers as Python ints, except those that only a double can hold:
+    JS writes e.g. -6.104650625426286e19 as -61046506254262860000."""
+    v = int(text)
+    return float(v) if abs(v) > 2 ** 53 else v
 
 
 OVERLAY_KEYS = ("dofs", "supports", "constraints", "loads", "masses", "end_offsets", "releases")
