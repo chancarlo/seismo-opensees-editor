@@ -87,12 +87,18 @@ Done (minimal first version):
   - `sectionsvg.js` draws a rect or circle section with dimensions (size in the file's length unit).
   - UI test: `tests/test_viewer_ui.py` runs `tests/ui_smoke.cjs` (headless Chromium) on a synthetic `.spf` and,
     when present, on S52 and S78: no console errors; levels, plan, elevation, selection, isolate/hide/back,
-    range, definitions, checks, labels, the prefix dialog and the element summaries work.
+    range, definitions, checks, labels, the prefix dialog, the element summaries, the plan mouse (middle-drag
+    pans, left-drag gives a 3D storey) and the Reference E dialog work.
   - Plans (user: "make the plan more intuitive; select a plan to view"): toolbar picker `#plan-pick`, Levels
     tab rows (top level first; a click opens the plan; inputs only behind "Edit levels"), PgUp / PgDn, and a
     level list along the view's right edge. A plan switches to Extruded (when there are extruded members) so
-    walls and columns show as footprints, ortho camera straight down, rotation locked (Rotate unlocks), and
-    fits the plan with its grid bubbles into the part of the view the bars leave free. Each view keeps its
+    walls and columns show as footprints, ortho camera straight down, and fits the plan with its grid
+    bubbles into the part of the view the bars leave free. Mouse (user: "to rotate from plan to 3D I just
+    want to use the mouse"; "middle button pans"): left drag rotates everywhere; in a plan it turns the
+    storey into 3D ("3D storey" once the camera is more than 1° off straight down, `planTilted()`; the
+    grid bubbles hide; "Plan view" snaps back, as does Top). PgUp / PgDn and the level list move the camera
+    with the storey, keeping the angle. Middle and right drag pan (`controls.mouseButtons`; middle-button
+    auto-scroll is prevented), wheel zooms. Each view keeps its
     own ticks (`visKey()` = 'plan' in a plan): plans start without slab strips, rigid arms, star rigid frames,
     floor masses, links/springs and point elements (`PLAN_HIDDEN_KINDS`; ticks in Show ▾ or the Display
     tab). Members that start at the plan's level and go up are left out (`elemZlo/elemZhi`), so the
@@ -110,6 +116,19 @@ Done (minimal first version):
     "Effective modulus" = class stiffness ÷ gross section property (rectangle: A = bh, I = bh³/12, J by the
     usual series; circle), not shown for rigid members. Columns not understood (e.g. Dimension_ID2) stay in
     the full record only. OpenSees elastic beams show their own E, G, A, J, Iy, Iz.
+  - Stiffness modifiers (user: "see the equivalent stiffness modifiers for a member"): modifier = class
+    stiffness ÷ (reference E × gross property), G = E ÷ 2(1 + ν), ν 0.2 by default (fits S78: column GJ
+    then gives 0.70 like their EI). The file has no E for these classes, so a Reference E table (dialog from
+    the Display tab or the "reference E" row) gives E per member type and storey range (from just above
+    level A up to and including level B; an "All other members" row as fallback), saved in the browser per
+    model (`seismoview-refe:<file>:<nodes>:<elements>:<up>`). Until the user saves one, a suggestion is used
+    (`suggestRefE`): for wall piers, columns and coupling beams, per storey the most common EA ÷ A of the
+    storey's columns and coupling beams (their EA taken as not reduced), in bands of equal E; for beams the
+    most common EA ÷ A of all beams. S78 suggestion: 35.4 GPa up to L19, 29.6 GPa above, beams 29.5 GPa;
+    modifiers then walls 0.51 / 0.51 / 0.26 / 0.25, columns 1.00 / 0.70 / 0.70 / 0.70, coupling beams
+    1.00 / 0.20 / 0.20 / 0.10. Slab strips get no row (their in-plane values are not a material stiffness).
+    Properties shows a table (stiffness, modifier, effective modulus) right under Member; a multi-selection
+    groups the members by modifier set (EA / EI / EI / GJ).
 
 - Portable Windows program (user chose "Option A"): `launcher/` (Go, standard library only) embeds the
   browser-only viewer (the artifact files, copied to `launcher/web/` by `tools/build_exe.py`, git-ignored) and

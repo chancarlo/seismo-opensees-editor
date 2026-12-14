@@ -28,10 +28,12 @@ def _playwright() -> bool:
 pytestmark = pytest.mark.skipif(not _playwright(), reason="node with Playwright not available")
 
 
-def run(model: Path, tmp_path: Path, elements: str = "") -> dict:
-    """elements: comma-separated element names whose Properties summary is read."""
+def run(model: Path, tmp_path: Path, elements: str = "", refe: str = "") -> dict:
+    """elements: comma-separated element names whose Properties summary is read;
+    refe: "<member type>:<E>:<element>" sets that type's first Reference E row, then reads the element."""
     out = tmp_path / "ui.json"
-    subprocess.run([NODE, str(HERE / "ui_smoke.cjs"), str(model), str(out), elements], check=True, timeout=600, cwd=HERE)
+    args = [NODE, str(HERE / "ui_smoke.cjs"), str(model), str(out), elements, refe]
+    subprocess.run(args, check=True, timeout=600, cwd=HERE)
     return json.loads(out.read_text())
 
 
@@ -62,11 +64,14 @@ def test_s52(tmp_path):
     assert r["planProj"] == "ortho" and r["planStrip"] == "L10"
     assert "Wall pier" in r["planLegend"] and "Slab strip" not in r["planLegend"]
     assert r["planDown"].startswith("L9") and r["planPicked"].startswith("Base")
+    # mouse: middle button pans (still a plan), left drag gives a 3D storey that PgDn keeps
+    assert r["afterMiddle"] == "Plan" and r["afterDrag"] == ["3D storey", False]
+    assert r["afterDragDown"] == "3D storey" and r["afterPlanTop"] == "Plan"
     assert r["stripAfterExit"] is True
     wall = r["elems"]["WL5"]
     assert wall["title"].startswith("Element WL5") and wall["raw"] == 1
-    assert wall["heads"] == ["Member", "Section", "Materials (of the section)", "Stiffness (element class)", "Ends", "Nodes"]
-    for words in ("size", "EA", "effective modulus", "derived", "releases"):
+    assert wall["heads"] == ["Member", "Stiffness (element class)", "Section", "Materials (of the section)", "Ends", "Nodes"]
+    for words in ("size", "reference E", "derived", "releases"):
         assert words in wall["text"], words
     assert "=" in r["elevation"]
     assert r["rangeAfterExit"].startswith("No range")
@@ -81,9 +86,16 @@ S78 = [p for p in PAIRS if p[0].stem == "S78_TH_base"]
 
 @pytest.mark.skipif(not S78, reason="S78 sample not present")
 def test_s78_summaries(tmp_path):
-    r = run(S78[0][0], tmp_path, "BM5040,RA21085,LCS25185")
+    r = run(S78[0][0], tmp_path, "WL1,CL5062,BM5040,RA21085,LCS25185", "Beam:35.401:BM5040")
     assert r["errors"] == []
-    beam, arm, link = (r["elems"][n] for n in ("BM5040", "RA21085", "LCS25185"))
-    assert "Release_1\treleased" in beam["text"] and "· E from EA" in beam["text"]
+    wall, col, beam, arm, link = (r["elems"][n] for n in ("WL1", "CL5062", "BM5040", "RA21085", "LCS25185"))
+    # suggested reference E: 35.4 GPa up to L19 for walls, columns and coupling beams
+    assert "35.4 GPa" in wall["text"] and "Wall pier, up to L19" in wall["text"]
+    assert "35.4 GPa" in col["text"] and "Column, up to L19" in col["text"]
+    assert "Release_1\treleased" in beam["text"]
     assert "not shown: a rigid member" in arm["text"]
     assert "Coupling-beam shear link" in link["title"] and "stiffness, local y" in link["text"]
+    rows = {(k, n) for k, _, n in r["refeRows"]}
+    assert ("Wall pier", "1,656") in rows and ("Beam", "757") in rows
+    # beams set to 35.401 GPa: BM5040's EA modifier becomes 1.00
+    assert r["refeAfter"][0][2] == "1.00" and "35.4 GPa" in r["refeRowText"]

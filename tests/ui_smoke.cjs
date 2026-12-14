@@ -52,8 +52,19 @@ server.listen(0, '127.0.0.1', async () => {
       res.planProj = await page.$eval('[data-proj].on', (e) => e.dataset.proj);
       res.planStrip = await page.$eval('#levelstrip', (e) => (e.hidden ? null : e.querySelector('.on b')?.textContent));
       res.planLegend = await text('#planlegend');
+      // mouse: the middle button pans (still a plan); a left drag turns the storey into 3D
+      const cb = await page.$eval('#canvas', (c) => { const r = c.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
+      await page.mouse.move(cb[0], cb[1]); await page.mouse.down({ button: 'middle' });
+      await page.mouse.move(cb[0] + 60, cb[1] + 30, { steps: 5 }); await page.mouse.up({ button: 'middle' });
+      res.afterMiddle = await text('#vb-title');
+      await page.mouse.move(cb[0], cb[1]); await page.mouse.down();
+      await page.mouse.move(cb[0] + 30, cb[1] - 100, { steps: 8 }); await page.mouse.up();
+      res.afterDrag = [await text('#vb-title'), await page.$eval('#plan-top', (e) => e.hidden)];
       await page.keyboard.press('PageDown');
       res.planDown = await page.$eval('#plan-level', (s) => s.selectedOptions[0]?.text);
+      res.afterDragDown = await text('#vb-title');
+      await page.click('#plan-top');
+      res.afterPlanTop = await text('#vb-title');
       await page.selectOption('#plan-pick', '0');
       res.planPicked = await page.$eval('#plan-level', (s) => s.selectedOptions[0]?.text);
       await page.click('#vb-exit');
@@ -74,6 +85,23 @@ server.listen(0, '127.0.0.1', async () => {
         text: await page.$eval('#props', (e) => [...e.children].filter((c) => c.tagName !== 'DETAILS').map((c) => c.innerText).join('\n')),
         raw: await page.$$eval('#props > details.raw', (d) => d.length),
       };
+    }
+    // reference E: set the first row of a member type, then read an element's modifiers
+    if (process.argv[5]) {
+      const [kind, E, elem] = process.argv[5].split(':');
+      await page.click('[data-tab=display]');
+      await page.click('#btn-refe');
+      res.refeRows = await page.$$eval('#refe-rows tr', (r) => r.map((x) => [x.querySelector('.rk').value, x.querySelector('.re').value, x.querySelector('.n').textContent]));
+      await page.$$eval('#refe-rows tr', (rows, [k, v]) => {
+        const tr = rows.find((x) => x.querySelector('.rk').value === k);
+        const inp = tr.querySelector('.re'); inp.value = v; inp.dispatchEvent(new Event('change', { bubbles: true }));
+      }, [kind, E]);
+      await page.click('#refe-dlg button[value=save]');
+      await page.fill('#search', elem);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => !/Loading/.test(document.getElementById('props').innerText));
+      res.refeAfter = await page.$$eval('.stiffbox table.stiff tbody tr', (r) => r.map((x) => [...x.cells].map((c) => c.innerText)));
+      res.refeRowText = await page.$$eval('#props tr', (r) => r.map((x) => x.innerText).find((t) => /^reference E/.test(t)) || '');
     }
     await page.keyboard.press('Escape');
     // select all shown, isolate, hide, show all, back

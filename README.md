@@ -71,7 +71,7 @@ The page has three columns: the left panel (tabs **Display**, **Levels**, **Sele
 
 ### Navigate
 
-- Rotate: left drag. Pan: right drag. Zoom: wheel (towards the cursor).
+- Rotate: left drag. Pan: middle or right drag. Zoom: wheel (towards the cursor).
 - Views: Fit, Iso, Top, Front, Side; vertical axis Z or Y. Top, Front and Side switch to an orthographic
   (unskewed) camera; **Persp / Ortho** switches by hand (key `5`). A scale bar shows the length unit.
 - **Lines / Extruded** (key `E`): extruded mode draws frame members with their section shape and size,
@@ -100,8 +100,12 @@ The page has three columns: the left panel (tabs **Display**, **Levels**, **Sele
 - Click a node, element, support, constraint or load to see its properties; click the same spot again to
   cycle through overlapping items. For an element, Properties starts with a summary: member type, length and
   storey; section size (with a drawing), height direction and bars; the section's materials (strength, E);
-  the stiffness of its element class (EA, EI both ways, GJ, and the effective modulus = stiffness ÷ gross
-  section property); releases and rigid end offsets; nodes. Values whose meaning was worked out from the
+  the stiffness of its element class (EA, EI both ways, GJ) with the stiffness modifier (stiffness ÷
+  (reference E × gross section property)) and the effective modulus (stiffness ÷ gross section property);
+  releases and rigid end offsets; nodes. The file does not hold the E the stiffnesses were made from: set it
+  per member type and storey range in **Reference E…** (Display tab, or click "reference E" in Properties).
+  Until you save a table, a suggestion from the file is used (per storey, the E that columns and coupling
+  beams give from EA ÷ area). With several elements selected, Properties groups them by modifier set. Values whose meaning was worked out from the
   numbers rather than read from a named field are marked "derived". Every field as stored in the file
   follows under "All record fields". Ctrl+click adds or removes. Esc clears the selection; Ctrl+A selects every
   visible element.
@@ -127,8 +131,9 @@ The page has three columns: the left panel (tabs **Display**, **Levels**, **Sele
 - **Plans**: pick one from **Plans…** in the toolbar, click a level in the Levels tab, or use PgUp / PgDn.
   A plan shows that floor from straight above with the walls and columns of the storey below as footprints,
   dashed grid lines with numbered / lettered bubbles, a legend, and a level list on the right to jump to
-  another floor. Slab strips, rigid arms, links and floor masses start hidden (**Show ▾** brings them back);
-  **Rotate** lets the plan turn in 3D; **Exit** returns to the view you had before.
+  another floor. Slab strips, rigid arms, links and floor masses start hidden (**Show ▾** brings them back).
+  Drag with the left mouse button to turn the storey into 3D (PgUp / PgDn keep the angle); **Plan view** or
+  **Top** goes back to the plan; **Exit** returns to the view you had before.
 - **Elevations**: along a grid line (found from column and wall positions) or along a line you draw with two
   clicks in a plan; slice thickness sets how much of the model either side is shown.
 

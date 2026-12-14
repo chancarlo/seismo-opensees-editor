@@ -275,6 +275,7 @@ table.levels td.lname { font-weight: 600; }
 .planlegend[hidden] { display: none; }
 .planlegend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 .planlegend span { white-space: nowrap; }
+.planlegend.tilted .muted { display: none; }
 .planshow { position: relative; }
 .planshow > summary { list-style: none; cursor: pointer; padding: 1px 7px; font-size: 12px; border: 1px solid var(--line);
   border-radius: 3px; background: #232830; }
@@ -283,4 +284,18 @@ table.levels td.lname { font-weight: 600; }
   border-radius: 4px; padding: 6px 8px; width: 270px; display: flex; flex-direction: column; gap: 3px; white-space: normal; }
 .planshow label { display: flex; gap: 6px; align-items: center; font-size: 12px; }
 .planshow label .n { margin-left: auto; color: var(--muted); }
-#plan-rotate.on { background: #2f5a85; }
+#plan-top[hidden] { display: none; }
+
+/* stiffness table (Properties) and Reference E dialog */
+.stiffbox table.stiff { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.stiffbox table.stiff th { text-align: right; color: var(--muted); font-weight: 500; padding: 2px 4px; border-bottom: 1px solid var(--line); }
+.stiffbox table.stiff td { text-align: right; padding: 2px 4px; border-bottom: 1px solid #262b33; white-space: nowrap; }
+.stiffbox table.stiff td:first-child, .stiffbox table.stiff th:first-child { text-align: left; color: var(--muted); }
+.stiffbox table.stiff td:nth-child(3) { color: #f3d27a; font-weight: 600; }
+.stiffbox .hint { margin: 4px 0 8px; font-size: 11px; }
+.subhead .btns { display: inline-flex; gap: 4px; }
+#refe-dlg { width: min(760px, 94vw); }
+#refe-dlg table.refe select { max-width: 200px; }
+#refe-dlg table.refe input.re { width: 90px; }
+#refe-dlg table.refe td.n { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+#refe-dlg label input { width: 70px; margin-left: 6px; }

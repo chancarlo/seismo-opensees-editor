@@ -85,8 +85,9 @@ function makeControls() {
   controls.enableDamping = false;
   controls.zoomToCursor = true;
   controls.screenSpacePanning = true;
-  controls.enableRotate = !(inPlan() && planLock);
-  controls.addEventListener('change', requestRender);
+  // left: rotate (in a plan this turns the storey into 3D); middle and right: pan; wheel: zoom
+  controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
+  controls.addEventListener('change', () => { requestRender(); if (inPlan()) planTiltChanged(); });
 }
 
 function dot(size) {   // round point sprite
@@ -212,7 +213,7 @@ let clipPlanes = [];
 let regionEps = 1e-9;
 let special = null;           // plan or elevation view: {kind: 'plan', k} | {kind: 'elev', title}
 let savedView = null;         // range, slab display, view mode and camera before the plan / elevation view
-let planLock = true;          // plan: the camera looks straight down and does not rotate
+let planWasTilted = false;    // plan: the camera was turned away from straight down (a 3D storey view)
 let kindPlanVisible = null;   // member types ticked in plan views (each view keeps its own ticks)
 let planBB = null;            // plan: box of the shown members (centred coordinates)
 // left out of plans at first (ticks in "Show" or in the legends)
@@ -256,7 +257,7 @@ function buildScene(geo, up = null) {
   $('up-axis').value = UI === 1 ? 'y' : 'z';
   const unitOf = (re) => String((geo.info || []).find((r) => re.test(r.k))?.v ?? '');
   lengthUnit = unitOf(/^Length_Unit$/i); forceUnit = unitOf(/^Force_Unit$/i); stressUnit = unitOf(/^Stress_Unit$/i);
-  solidOf = null;
+  solidOf = null; refeCache = null;
   // bounding box and centre (positions are stored centred for float precision)
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < NN; i++) for (let k = 0; k < 3; k++) {
@@ -423,6 +424,7 @@ function computeKinds() {
   isSlab = new Uint8Array(NE);
   const slab = new Set(MK.kinds.map((k, i) => (/slab/i.test(k.name) ? i : -1)).filter((i) => i >= 0));
   for (let e = 0; e < NE; e++) if (slab.has(MK.kind[e])) isSlab[e] = 1;
+  refeCache = null;
 }
 
 // grid lines: numbers across the first plan axis, letters across the second, in order
@@ -1191,8 +1193,8 @@ function viewDir(v) {
 
 function setView(v) {
   if (!controls) return;
-  if (inPlan() && planLock && v !== 'top' && v !== 'fit') setPlanLock(false);
-  if (inPlan() && (v === 'fit' || v === 'top')) { fitPlan(); return; }
+  // in a plan, Top (and Fit while looking down) give the plan; other views show the storey in 3D
+  if (inPlan() && (v === 'top' || (v === 'fit' && !planTilted()))) { if (v === 'top') setProjection('ortho'); fitPlan(); return; }
   if (v === 'top' || v === 'front' || v === 'side') setProjection('ortho');
   fitVisible(v === 'fit' ? null : viewDir(v));
 }
@@ -1326,7 +1328,7 @@ function drawLabels(w, h) {
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, lc.width, lc.height);
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (G && inPlan()) drawPlanGrids(g, w, h);
+  if (G && inPlan() && !planTilted()) drawPlanGrids(g, w, h);
   if (!G || labelMode === 'off') { $('label-note').textContent = ''; return; }
   if (!labelItems) { labelItems = buildLabelItems(); $('label-note').textContent = labelItems.note; }
   const { pos, text } = labelItems;
@@ -1501,6 +1503,7 @@ function inTri(px, py, ax, ay, bx, by, cx, cy) {
 // ------------------------------------------------------------------ mouse: click, Ctrl+click, Shift+drag box
 let down = null;
 canvas.addEventListener('pointerdown', (ev) => { down = [ev.offsetX, ev.offsetY, ev.button]; });
+canvas.addEventListener('mousedown', (ev) => { if (ev.button === 1) ev.preventDefault(); });   // no auto-scroll: the middle button pans
 canvas.addEventListener('pointerup', (ev) => {
   const d = down; down = null;
   if (!d || d[2] !== 0 || Math.hypot(ev.offsetX - d[0], ev.offsetY - d[1]) > 4) return;
@@ -1880,7 +1883,7 @@ function renderInto(box, sections, linkElements) {
     }
     if (!s.rows.length) { const tr = document.createElement('tr'); tr.innerHTML = '<td class="k">(none)</td><td></td>'; tb.appendChild(tr); }
     box.appendChild(tb);
-    if (s.html) { const f = document.createElement('div'); f.className = 'secfig'; f.innerHTML = s.html; box.appendChild(f); }
+    if (s.html) { const f = document.createElement('div'); f.className = s.htmlClass || 'secfig'; f.innerHTML = s.html; box.appendChild(f); }
   }
 }
 
@@ -1932,11 +1935,6 @@ function solidIndex(e) {
 const big = (v) => (Math.abs(v) >= 1e4 ? Number((+v).toPrecision(5)).toLocaleString('en-US') : fmtNum(+(+v).toPrecision(6)));
 const withUnit = (v, u) => (u ? `${big(v)} ${u}` : big(v));
 const sig = (v, n) => Number((+v).toPrecision(n)).toLocaleString('en-US', { maximumFractionDigits: 6 });
-function modulusText(v) {   // force / length²
-  const u = forceUnit && lengthUnit ? `${forceUnit}/${lengthUnit}²` : '';
-  const gpa = forceUnit === 'kN' && lengthUnit === 'm' ? 1e-6 : forceUnit === 'N' && lengthUnit === 'mm' ? 1e-3 : 0;
-  return withUnit(v, u) + (gpa ? ` (${sig(v * gpa, 3)} GPa)` : '');
-}
 function stressText(v) {
   const mpa = { kPa: 1e-3, Pa: 1e-6 }[stressUnit];
   return withUnit(v, stressUnit) + (mpa ? ` (${sig(v * mpa, 4)} MPa)` : '');
@@ -1955,9 +1953,195 @@ function grossProps(pr) {   // gross section properties of a profile (h along th
     J: a * c ** 3 * (1 / 3 - 0.21 * (c / a) * (1 - c ** 4 / (12 * a ** 4))) };
 }
 
+function elemProfile(e) {   // the drawn section shape of an element, or null
+  const si = G.elem_section?.[e] ?? -1, k = solidIndex(e);
+  const pi = k >= 0 ? G.solid.prof[k] : si >= 0 ? (G.section_profile?.[si] ?? -1) : -1;
+  return pi >= 0 ? G.solid?.profiles?.[pi] ?? null : null;
+}
+
 function directionText(d) {
   const i = [0, 1, 2].reduce((m, k) => (Math.abs(d[k]) > Math.abs(d[m]) ? k : m), 0);
   return Math.abs(d[i]) > 0.9999 ? `along global ${'XYZ'[i]}` : `(${d.map((v) => +v.toFixed(3)).join(', ')})`;
+}
+
+// ------------------------------------------------------------------ stiffness modifiers
+// The element class stores the stiffnesses (EA, EI, EI, GJ), not the E they were made from, so the
+// modifier needs a reference E: set per member type and storey range in the Reference E table (saved
+// per model in this browser), which starts from a suggestion taken from the file.
+const STIFF_TERMS = ['EA', 'EI (b·h³/12)', 'EI (h·b³/12)', 'GJ'];
+const STIFF_TIPS = ['axial: Parameter0', 'bending with the section height (h along the height direction): Parameter1',
+  'bending the other way: Parameter2', 'torsion: Parameter3'];
+const REFE_KINDS = ['Wall pier', 'Column', 'Coupling / transfer beam'];   // E of the storey's columns and coupling beams
+let refeCache = null;
+const refeKey = () => levelKey().replace(/^seismoview-levels:/, 'seismoview-refe:');
+const levelTol = () => LV?.tol || 1e-6 * radius;
+const fmtMod = (v) => (!Number.isFinite(v) ? '–' : Math.abs(v) >= 100 ? sig(v, 3) : v.toFixed(2));
+
+function perGPa() {   // model stiffness units (force / length²) in one GPa, when the units are known
+  return { 'kN m': 1e6, 'N mm': 1e3, 'N m': 1e9, 'kN mm': 1, 'MN m': 1e3, 'kN cm': 1e2, 'kip in': 145.0377,
+    'lb in': 145037.7, 'kip ft': 20885.43 }[`${forceUnit} ${lengthUnit}`] ?? null;
+}
+function eText(v) {
+  const g = perGPa();
+  return g ? `${sig(v / g, 3)} GPa` : withUnit(v, forceUnit && lengthUnit ? `${forceUnit}/${lengthUnit}²` : '');
+}
+
+function memberStiffness(e) {   // elfrm class values with the gross section of the drawn profile
+  const ci = G.elem_class?.[e] ?? -1, Cd = G.defs?.class;
+  if (!Cd || ci < 0) return null;
+  const row = Cd.rows[ci], cK = Cd.cols.indexOf('Kind'), cV = Cd.cols.indexOf('Values');
+  if (cK < 0 || row[cK] !== 'elfrm' || cV < 0 || !Array.isArray(row[cV]) || row[cV].length < 4) return null;
+  const gp = grossProps(elemProfile(e));
+  return gp ? { vals: row[cV], gp } : null;
+}
+
+// first row for the member's type, else the first "all other members" row, whose storey range holds it
+function matchRefRow(e, rows) {
+  const zc = absZ(elemCent[3 * e + UI]), tol = levelTol(), name = MK.kinds[MK.kind[e]].name;
+  const inRange = (r) => (r.fromZ === null || zc > r.fromZ + tol) && (r.toZ === null || zc <= r.toZ + tol);
+  return rows.find((r) => r.kind === name && inRange(r)) || rows.find((r) => r.kind === '*' && inRange(r)) || null;
+}
+
+function stiffnessModifiers(e) {
+  const st = memberStiffness(e);
+  if (!st) return null;
+  const R = refe(), rigid = /rigid/i.test(MK.kinds[MK.kind[e]].name);
+  const ref = rigid ? null : matchRefRow(e, R.rows), Gm = ref ? ref.E / (2 * (1 + R.nu)) : null;
+  const gross = [st.gp.A, st.gp.Ih, st.gp.Iw, st.gp.J];
+  const eff = gross.map((g, j) => st.vals[j] / g);
+  return { ...st, rigid, ref, Gm, eff, mods: ref ? eff.map((v, j) => v / (j === 3 ? Gm : ref.E)) : null };
+}
+
+function refe() {
+  if (!refeCache) {
+    const saved = G && LV ? store.get(refeKey()) : null;
+    refeCache = saved?.rows ? { nu: saved.nu ?? 0.2, rows: saved.rows, suggested: false } : suggestRefE();
+  }
+  return refeCache;
+}
+
+// Suggestion: per storey, the E that the columns and coupling beams give (EA ÷ area, most common value:
+// their EA taken as not reduced) for wall piers, columns and coupling beams, in bands of equal E; beams:
+// the E most beams give, over the whole height.
+function suggestRefE() {
+  const out = { nu: 0.2, rows: [], suggested: true };
+  if (!G || !MK || !LV?.levels.length) return out;
+  const L = LV.levels, n = L.length, tol = levelTol();
+  const idx = (name) => MK.kinds.findIndex((k) => k.name === name);
+  const iCol = idx('Column'), iCB = idx('Coupling / transfer beam'), iBeam = idx('Beam');
+  const r3 = (v) => +(+v).toPrecision(3);
+  const per = Array.from({ length: n + 1 }, () => new Map()), beams = new Map();
+  const add = (m, v) => { const k = r3(v); if (!m.has(k)) m.set(k, []); m.get(k).push(v); };
+  for (let e = 0; e < NE; e++) {
+    const kd = MK.kind[e];
+    if (kd < 0 || (kd !== iCol && kd !== iCB && kd !== iBeam)) continue;
+    const st = memberStiffness(e);
+    const v = st ? st.vals[0] / st.gp.A : NaN;
+    if (!(v > 0) || !Number.isFinite(v)) continue;
+    if (kd === iBeam) { add(beams, v); continue; }
+    const zc = absZ(elemCent[3 * e + UI]);
+    let k = L.findIndex((l) => l.z >= zc - tol);
+    if (k < 0) k = n;
+    add(per[k], v);
+  }
+  const mode = (m) => {
+    let best = null;
+    for (const list of m.values()) if (!best || list.length > best.length) best = list;
+    if (!best) return null;
+    const s = best.slice().sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const Es = per.map(mode), first = Es.find((v) => v !== null) ?? null;
+  if (first !== null) {
+    for (let k = 0; k <= n; k++) if (Es[k] === null) Es[k] = k ? Es[k - 1] : first;
+    let k0 = 0;
+    for (let k = 1; k <= n + 1; k++) {
+      if (k <= n && r3(Es[k]) === r3(Es[k0])) continue;
+      for (const kind of REFE_KINDS) {
+        if (idx(kind) >= 0) out.rows.push({ kind, fromZ: k0 > 0 ? L[k0 - 1].z : null, toZ: k - 1 >= n - 1 ? null : L[k - 1].z, E: Es[k0] });
+      }
+      k0 = k;
+    }
+  }
+  const eb = mode(beams);
+  if (eb !== null) out.rows.push({ kind: 'Beam', fromZ: null, toZ: null, E: eb });
+  const order = (r) => (r.kind === '*' ? 1e9 : AN.KIND_ORDER.indexOf(r.kind));
+  out.rows.sort((a, b) => (order(a) - order(b)) || ((a.fromZ ?? -Infinity) - (b.fromZ ?? -Infinity)));
+  return out;
+}
+
+function levelNameAt(z) {
+  if (z === null) return null;
+  const l = LV.levels.find((v) => Math.abs(v.z - z) <= levelTol());
+  return l ? l.name : `${['x', 'y', 'z'][UI]} = ${fmtNum(+z.toPrecision(7))}`;
+}
+function refRowText(r) {
+  const a = levelNameAt(r.fromZ), b = levelNameAt(r.toZ);
+  const where = a === null && b === null ? 'all storeys' : a === null ? `up to ${b}` : b === null ? `above ${a}` : `${a}–${b}`;
+  return `${r.kind === '*' ? 'all other members' : r.kind}, ${where}`;
+}
+
+// ---- Reference E dialog
+function refeRow(r = { kind: '', fromZ: null, toZ: null, E: null }) {
+  const L = LV.levels, g = perGPa() || 1, tr = document.createElement('tr');
+  const names = [...new Set(MK.kinds.map((k) => k.name))];
+  if (r.kind && r.kind !== '*' && !names.includes(r.kind)) names.push(r.kind);
+  const opt = (v, t, on) => `<option value="${esc(v)}"${on ? ' selected' : ''}>${esc(t)}</option>`;
+  const lvOpts = (z, none) => {
+    const k = z === null ? -1 : L.findIndex((l) => Math.abs(l.z - z) <= levelTol());
+    let h = opt('', none, z === null);
+    if (z !== null && k < 0) h += opt(`z:${z}`, levelNameAt(z), true);
+    return h + L.map((l, i) => opt(String(i), `${l.name} (${fmtNum(+l.z.toPrecision(7))})`, i === k)).join('');
+  };
+  tr.innerHTML = `<td><select class="rk">${names.map((n) => opt(n, n, n === r.kind)).join('')}${opt('*', 'All other members', r.kind === '*')}</select></td>` +
+    `<td><select class="rf">${lvOpts(r.fromZ, '(bottom)')}</select></td><td><select class="rt">${lvOpts(r.toZ, '(top)')}</select></td>` +
+    `<td><input class="re" type="number" step="any" min="0"></td><td class="n"></td><td><button type="button" title="Remove">×</button></td>`;
+  if (r.E) tr.querySelector('.re').value = String(+(r.E / g).toPrecision(5));
+  tr.querySelector('button').onclick = () => { tr.remove(); refeCounts(); };
+  tr.addEventListener('change', refeCounts);
+  return tr;
+}
+
+function refeReadRows() {
+  const L = LV.levels, g = perGPa() || 1;
+  const zOf = (v) => (v === '' ? null : v.startsWith('z:') ? +v.slice(2) : L[+v].z);
+  return [...$('refe-rows').querySelectorAll('tr')].map((tr) => ({
+    kind: tr.querySelector('.rk').value, fromZ: zOf(tr.querySelector('.rf').value), toZ: zOf(tr.querySelector('.rt').value),
+    E: parseFloat(tr.querySelector('.re').value) * g,
+  }));
+}
+
+function refeCounts() {   // members each row gives E to (frame members with a drawn section)
+  const rows = refeReadRows(), valid = rows.filter((r) => r.E > 0), n = new Map(valid.map((r) => [r, 0]));
+  let none = 0;
+  for (let e = 0; e < NE; e++) {
+    if (!memberStiffness(e) || /rigid/i.test(MK.kinds[MK.kind[e]].name)) continue;
+    const r = matchRefRow(e, valid);
+    if (r) n.set(r, n.get(r) + 1); else none++;
+  }
+  [...$('refe-rows').querySelectorAll('tr')].forEach((tr, i) => {
+    tr.querySelector('.n').textContent = rows[i].E > 0 ? n.get(rows[i]).toLocaleString() : 'no E';
+  });
+  $('refe-none').textContent = none ? `${none.toLocaleString()} frame member(s) match no row: they show no modifiers.` : 'Every frame member matches a row.';
+}
+
+function fillRefE(R) {
+  $('refe-nu').value = String(R.nu);
+  const tb = $('refe-rows'); tb.innerHTML = '';
+  for (const r of R.rows) tb.appendChild(refeRow(r));
+  $('refe-src').textContent = R.suggested
+    ? 'Suggested from the file: for wall piers, columns and coupling beams, the E that the columns and coupling beams of each ' +
+      'storey give from EA ÷ area (their EA taken as not reduced); for beams, the E most beams give. Check it against your model.'
+    : 'Your table, saved in this browser for this model.';
+  refeCounts();
+}
+
+function openRefE() {
+  if (!G || !LV) return;
+  const g = perGPa();
+  $('refe-head-e').textContent = g ? 'E (GPa)' : `E (${forceUnit || 'force'}/${lengthUnit || 'length'}²)`;
+  fillRefE(refe());
+  $('refe-dlg').showModal();
 }
 
 // OpenSees elastic members carry their stiffness inputs themselves (fields of the element record)
@@ -1975,9 +2159,7 @@ function elementSummary(e, record = []) {
   out.push({ title: 'Member', rows: member });
 
   // section: size, drawing, orientation, bars
-  const si = G.elem_section?.[e] ?? -1, S = G.defs?.section, k = solidIndex(e);
-  const pi = k >= 0 ? G.solid.prof[k] : si >= 0 ? (G.section_profile?.[si] ?? -1) : -1;
-  const pr = pi >= 0 ? G.solid?.profiles?.[pi] : null;
+  const si = G.elem_section?.[e] ?? -1, S = G.defs?.section, k = solidIndex(e), pr = elemProfile(e);
   if (S && si >= 0) {
     const row = S.rows[si], rows = [{ k: defTitle('section'), v: S.names[si], link: ['section', si] }], more = [];
     S.cols.forEach((c, j) => {
@@ -2016,19 +2198,30 @@ function elementSummary(e, record = []) {
     const row = Cd.rows[ci], cK = Cd.cols.indexOf('Kind'), cV = Cd.cols.indexOf('Values');
     const kind = cK >= 0 ? row[cK] : '', vals = cV >= 0 && Array.isArray(row[cV]) ? row[cV] : null;
     const rows = [{ k: defTitle('class'), v: Cd.names[ci], link: ['class', ci] }];
+    let stiffHtml = '';
     if (kind) rows.push({ k: 'class type', v: kind });
     const F = forceUnit, Lu = lengthUnit;
     if (kind === 'elfrm' && vals?.length >= 4) {
-      const gp = grossProps(pr);
-      const terms = [['EA', gp?.A, F, 'E'], ['EI, height direction (b·h³/12)', gp?.Ih, F && Lu ? `${F}·${Lu}²` : '', 'E'],
-        ['EI, width direction (h·b³/12)', gp?.Iw, F && Lu ? `${F}·${Lu}²` : '', 'E'], ['GJ', gp?.J, F && Lu ? `${F}·${Lu}²` : '', 'G']];
-      terms.forEach(([lab, , u], j) => rows.push({ k: lab, v: withUnit(vals[j], u), s: 'der',
-        n: `Parameter${j} of the element class; what it is was worked out from the values (it follows the gross section property), not given by the file` }));
-      if (gp && /rigid/i.test(MK.kinds[MK.kind[e]].name)) {
-        rows.push({ k: 'effective modulus', v: 'not shown: a rigid member (stiffness set very large on purpose)' });
-      } else if (gp) {
-        rows.push({ k: 'effective modulus', v: '= stiffness ÷ gross section property' });
-        terms.forEach(([lab, g, , m], j) => rows.push({ k: `· ${m} from ${lab.split(',')[0]}${j === 1 ? ' (h)' : j === 2 ? ' (b)' : ''}`, v: modulusText(vals[j] / g) }));
+      const m = stiffnessModifiers(e), u = F && Lu ? [F, `${F}·${Lu}²`, `${F}·${Lu}²`, `${F}·${Lu}²`] : ['', '', '', ''];
+      if (m) {
+        const R = refe();
+        if (m.rigid) rows.push({ k: 'modifiers', v: 'not shown: a rigid member (stiffness set very large on purpose)' });
+        else if (m.ref) {
+          rows.push({ k: 'reference E', act: openRefE, actTitle: 'Change the reference E (Reference E table)',
+            v: `${eText(m.ref.E)}, ν ${R.nu} (G ${eText(m.Gm)}) · row: ${refRowText(m.ref)}${R.suggested ? ' · suggested from the file' : ''}` });
+        } else rows.push({ k: 'reference E', act: openRefE, actTitle: 'Add a reference E (Reference E table)',
+          v: `none set for ${MK.kinds[MK.kind[e]].name}: no modifiers (click "reference E" to add one)` });
+        const cell = (x) => `<td>${esc(x)}</td>`;
+        const body = STIFF_TERMS.map((lab, j) => `<tr><td title="${esc(STIFF_TIPS[j])}">${esc(lab)}</td>` + cell(withUnit(vals[j], u[j])) +
+          cell(m.rigid ? 'rigid' : m.mods ? fmtMod(m.mods[j]) : '–') + cell(m.rigid ? '–' : (j === 3 ? 'G ' : '') + eText(m.eff[j])) + '</tr>').join('');
+        stiffHtml = `<table class="stiff"><thead><tr><th></th><th>stiffness <span class="badge der" title="Parameter0–3 of the element class; ` +
+          'what each is was worked out from the values (they follow the gross section), not given by the file">derived</span></th>' +
+          `<th>modifier</th><th>effective modulus</th></tr></thead><tbody>${body}</tbody></table>` +
+          '<p class="hint">modifier = stiffness ÷ (reference E × gross section property), G = E ÷ 2(1 + ν); effective modulus = ' +
+          'stiffness ÷ gross section property. Gross: A = b·h, I = b·h³/12 and h·b³/12 (h along the height direction), J of the rectangle.</p>';
+      } else {
+        STIFF_TERMS.forEach((lab, j) => rows.push({ k: lab, v: withUnit(vals[j], u[j]), s: 'der',
+          n: `Parameter${j} of the element class; what it is was worked out from the values, not given by the file` }));
       }
     } else if (kind === 'linLink' && vals?.length === 6) {
       ['x', 'y', 'z', 'rx', 'ry', 'rz'].forEach((d, j) => rows.push({ k: `stiffness, local ${d}`,
@@ -2036,7 +2229,7 @@ function elementSummary(e, record = []) {
         n: `Damping_Parameter_${j} in the XML export; the six values act as the spring stiffnesses (worked out from the values)` }));
     } else if (vals) rows.push({ k: 'values', v: vals.map((v) => big(v)).join(', ') });
     Cd.cols.forEach((c, j) => { if (j !== cK && j !== cV && c !== 'Section') rows.push({ k: c, v: row[j] }); });
-    out.push({ title: kind === 'elfrm' || kind === 'linLink' ? 'Stiffness (element class)' : 'Element class', rows });
+    out.push({ title: kind === 'elfrm' || kind === 'linLink' ? 'Stiffness (element class)' : 'Element class', rows, html: stiffHtml, htmlClass: 'stiffbox' });
   }
 
   // OpenSees: stiffness inputs given on the element itself
@@ -2060,6 +2253,9 @@ function elementSummary(e, record = []) {
   } else if (O && ns.length === 2) ends.push({ k: 'rigid end offsets', v: 'none' });
   if (ends.length) out.push({ title: 'Ends', rows: ends });
   out.push({ title: 'Nodes', rows: ns.map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) });
+  // stiffness (with the modifiers) right after the member rows
+  const st = out.findIndex((x) => x.title.startsWith('Stiffness'));
+  if (st > 1) out.splice(1, 0, ...out.splice(st, 1));
   return out;
 }
 
@@ -2128,6 +2324,13 @@ function selectionSummary() {
   group('Element types', (e) => E.type[e], (k) => E.types[k]);
   if (G.elem_section && G.defs?.section) group('Sections', (e) => G.elem_section[e], (k) => (k >= 0 ? G.defs.section.names[k] : '(none)'));
   group('Levels', (e) => storeyText(absZ(elemCent[3 * e + UI])) || '–', (k) => k);
+  if (els.some((e) => memberStiffness(e))) {
+    const mods = new Map(els.map((e) => [e, stiffnessModifiers(e)]));
+    group('Stiffness modifiers (EA / EI b·h³ / EI h·b³ / GJ)', (e) => {
+      const m = mods.get(e);
+      return !m ? 'no frame stiffness' : m.rigid ? 'rigid' : !m.mods ? 'no reference E' : m.mods.map(fmtMod).join(' / ');
+    }, (k) => k);
+  }
   const shown = selItems.slice(0, 200);
   out.push({ title: `Items${selItems.length > 200 ? ' (first 200)' : ''}`, rows: shown.map(({ kind, i }) => ({
     k: kind === 'element' ? E.names[i] : kind === 'node' ? G.nodes.names[i] : `${kind} ${i}`,
@@ -2317,6 +2520,7 @@ function levelsChanged() {
 let levelEdit = false;   // Levels tab: rename / remove / add shown
 function buildLevels() {
   const L = LV.levels, ax = ['x', 'y', 'z'][UI];
+  refeCache = null;
   $('levels-src').textContent = LV.edited ? 'Edited in this browser (saved for this file).'
     : L.length ? `Detected from ${LV.source}${L.some((l) => l.base) ? ' and the lowest supports (base)' : ''}.` : 'No levels found.';
   $('level-editbar').hidden = !levelEdit;
@@ -2427,17 +2631,15 @@ function leaveSpecial(restore) {
 }
 const exitSpecial = () => leaveSpecial(true);
 
-function setPlanLock(lock) {
-  planLock = lock;
-  $('plan-rotate').classList.toggle('on', !lock);
-  if (lock && inPlan()) {   // back to looking straight down, same centre and scale
-    const t0 = controls.target.clone();
-    setProjection('ortho');
-    camera.position.copy(t0).addScaledVector(viewDir('top'), radius * 4);
-    camera.lookAt(t0); camera.updateProjectionMatrix();
-  }
-  makeControls();
-  requestRender();
+// plan turned into 3D by the mouse: the camera no longer looks (nearly) straight down
+function planTilted() {
+  if (!inPlan() || !controls) return false;
+  const d = camera.position.clone().sub(controls.target).normalize();
+  return d.dot(new V3(...upVec())) < Math.cos(THREE.MathUtils.degToRad(1));
+}
+function planTiltChanged() {
+  const t = planTilted();
+  if (t !== planWasTilted) { planWasTilted = t; updateViewbar(); }
 }
 
 function updateViewbar() {
@@ -2455,10 +2657,12 @@ function updateViewbar() {
   if (plan) {
     const L = LV.levels, k = special.k, ax = ['x', 'y', 'z'][UI];
     $('plan-level').value = String(k);
-    $('vb-title').textContent = 'Plan';
+    planWasTilted = planTilted();
+    $('vb-title').textContent = planWasTilted ? '3D storey' : 'Plan';
+    $('plan-top').hidden = !planWasTilted;
+    $('planlegend').classList.toggle('tilted', planWasTilted);
     $('vb-sub').textContent = `${ax} = ${fmtNum(+L[k].z.toPrecision(7))}` +
       (k > 0 ? ` · storey ${L[k - 1].name}–${L[k].name} (${fmtNum(+(L[k].z - L[k - 1].z).toPrecision(5))})` : ' · lowest level');
-    $('plan-rotate').classList.toggle('on', !planLock);
     buildLevelStrip();
     for (const tr of $('levels').querySelectorAll('tr[data-k]')) tr.classList.toggle('on', +tr.dataset.k === k);
   } else {
@@ -2486,7 +2690,7 @@ function enterPlan(k) {
   const L = LV.levels;
   if (!G || !L.length) { status('No levels: add one in the Levels tab.'); return; }
   k = Math.max(0, Math.min(L.length - 1, k));
-  const first = !inPlan();
+  const first = !inPlan(), prevK = first ? null : special.k;
   if (first && special) leaveSpecial(true);   // from an elevation: back to the view before it first
   enterSpecial();
   special = { kind: 'plan', k };
@@ -2494,16 +2698,20 @@ function enterPlan(k) {
   range.hi = { z: L[k].z, level: k, side: 1 };
   range.slice = null;
   if (first) {
-    planLock = true;
     const anySolid = !!G.solid?.elems?.length;
     setMode(anySolid ? 'solid' : viewMode, false);   // also applies the plan's layer ticks
     if (slabMode === 'solid') setSlabMode('outline', false);
     buildKindLegend(); buildLayerLegend(); buildPlanShow();
     makeControls();
   }
+  if (!first && prevK !== k) {   // the camera moves with the storey, keeping its angle
+    const d = new V3(...upVec()).multiplyScalar(L[k].z - L[prevK].z);
+    camera.position.add(d); controls.target.add(d); camera.updateProjectionMatrix(); controls.update();
+  }
   computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
   if (first) { setProjection('ortho'); fitPlan(); }
-  status(`Plan of ${L[k].name} (${['x', 'y', 'z'][UI]} = ${fmtNum(L[k].z)}): PgUp / PgDn or the list on the right for other levels`);
+  status(`Plan of ${L[k].name} (${['x', 'y', 'z'][UI]} = ${fmtNum(L[k].z)}): drag to turn the storey in 3D; ` +
+    'PgUp / PgDn or the list on the right for other levels');
 }
 
 function fitPlan() {
@@ -2961,6 +3169,18 @@ function savePrefixes(table) {
 }
 
 $('prefix-add').onclick = () => $('prefix-rows').appendChild(prefixRow());
+$('btn-refe').onclick = openRefE;
+$('refe-add').onclick = () => { $('refe-rows').appendChild(refeRow()); refeCounts(); };
+$('refe-suggest').onclick = () => { const R = suggestRefE(); R.nu = parseFloat($('refe-nu').value) || R.nu; fillRefE(R); };
+$('refe-form').addEventListener('submit', (e) => {
+  if (e.submitter?.value === 'clear') { store.set(refeKey(), null); refeCache = null; showSelectionProps(); return; }
+  if (e.submitter?.value !== 'save') return;
+  const nu = parseFloat($('refe-nu').value);
+  const rows = refeReadRows().filter((r) => r.E > 0 && r.kind);
+  store.set(refeKey(), { v: 1, nu: Number.isFinite(nu) && nu >= 0 && nu < 0.5 ? nu : 0.2, rows });
+  refeCache = null;
+  showSelectionProps();
+});
 $('prefix-reset').onclick = () => {
   const tb = $('prefix-rows'); tb.innerHTML = '';
   for (const [p, k] of AN.DEFAULT_PREFIXES) tb.appendChild(prefixRow(p, k));
@@ -3253,7 +3473,7 @@ $('plan-level').onchange = (e) => enterPlan(+e.target.value);
 $('plan-up').onclick = () => special?.kind === 'plan' && enterPlan(special.k + 1);
 $('plan-down').onclick = () => special?.kind === 'plan' && enterPlan(special.k - 1);
 $('vb-exit').onclick = exitSpecial;
-$('plan-rotate').onclick = () => setPlanLock(!planLock);
+$('plan-top').onclick = () => { setProjection('ortho'); fitPlan(); };
 $('plan-pick').onchange = (e) => { if (e.target.value !== '') enterPlan(+e.target.value); e.target.value = ''; };
 $('level-edit').onchange = (e) => { levelEdit = e.target.checked; buildLevels(); };
 $('sel-by').onchange = buildSelectByValue;

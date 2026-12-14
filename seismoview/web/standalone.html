@@ -67,7 +67,7 @@
           </select>
         </label>
         <div id="color-key" class="legend"></div>
-        <div class="subhead"><span>Member types</span><button id="btn-prefixes" class="small" title="Edit the element name prefixes that give member types">Prefixes…</button></div>
+        <div class="subhead"><span>Member types</span><span class="btns"><button id="btn-refe" class="small" title="The E that stiffness modifiers are measured against, per member type and storey">Reference E…</button><button id="btn-prefixes" class="small" title="Edit the element name prefixes that give member types">Prefixes…</button></span></div>
         <div id="kind-legend" class="legend"></div>
         <div class="subhead"><span>Element types</span></div>
         <div id="legend" class="legend"></div>
@@ -215,7 +215,7 @@
         <b id="vb-title"></b>
         <span id="vb-plan"><button id="plan-down" title="Level below (PgDn)">▼</button><select id="plan-level"></select><button id="plan-up" title="Level above (PgUp)">▲</button></span>
         <span id="vb-sub" class="muted"></span>
-        <span id="vb-plan-tools"><details id="plan-show" class="planshow"><summary title="What the plan shows">Show ▾</summary><div id="plan-show-list"></div></details><button id="plan-rotate" title="Let the plan rotate in 3D (locked: looking straight down)">Rotate</button></span>
+        <span id="vb-plan-tools"><details id="plan-show" class="planshow"><summary title="What the plan shows">Show ▾</summary><div id="plan-show-list"></div></details><button id="plan-top" title="Back to the plan, looking straight down" hidden>Plan view</button></span>
         <button id="vb-exit" title="Back to the range before this view">Exit</button>
       </div>
       <div id="levelstrip" class="levelstrip" hidden></div>
@@ -269,6 +269,28 @@
       <button type="button" id="prefix-add">Add row</button>
       <button type="button" id="prefix-reset">Default table</button>
       <span class="spacer"></span>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="save" class="primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="refe-dlg">
+  <form method="dialog" id="refe-form">
+    <h2>Reference E for stiffness modifiers</h2>
+    <p class="small">Modifier = stiffness in the element class ÷ (reference E × gross section property), with G = E ÷ 2(1 + ν).
+    The file holds the stiffnesses, not the E they were made from, so the E is set here: a member takes the row for its
+    type whose storey range holds it (from just above the first level up to and including the second), else an
+    “All other members” row.</p>
+    <p class="small" id="refe-src"></p>
+    <div class="row"><label>ν (Poisson’s ratio) <input id="refe-nu" type="number" step="0.01" min="0" max="0.49"></label></div>
+    <table class="prefix refe"><thead><tr><th>Member type</th><th>From level</th><th>To level</th><th id="refe-head-e">E</th><th>members</th><th></th></tr></thead><tbody id="refe-rows"></tbody></table>
+    <p class="small" id="refe-none"></p>
+    <div class="row">
+      <button type="button" id="refe-add">Add row</button>
+      <button type="button" id="refe-suggest">Suggested from the file</button>
+      <span class="spacer"></span>
+      <button value="clear" formnovalidate title="Forget the saved table and use the suggestion">Use suggestion</button>
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="save" class="primary">Save</button>
     </div>
