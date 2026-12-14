@@ -85,6 +85,7 @@ function makeControls() {
   controls.enableDamping = false;
   controls.zoomToCursor = true;
   controls.screenSpacePanning = true;
+  controls.enableRotate = !(inPlan() && planLock);
   controls.addEventListener('change', requestRender);
 }
 
@@ -171,7 +172,7 @@ let NN = 0, NE = 0;
 const center = new V3();
 let radius = 1;
 let UI = 2;                   // index of the vertical axis (2: z up, 1: y up)
-let lengthUnit = '';
+let lengthUnit = '', forceUnit = '', stressUnit = '';
 let typeVisible = [], typeColors = [];
 let MK = null;                // member types: {kind, kinds: [{name, color, n, guessed}], guessed}
 let kindVisible = [];
@@ -182,6 +183,7 @@ let visStack = [];            // earlier {hidden, iso} for "Back"
 let elemVis = null, nodeVis = null;   // final visibility per element / node
 let visFilterOn = false;      // some elements are not shown: nodes and overlays are filtered too
 let elemCent = null;          // element centroids (centred)
+let elemZlo = null, elemZhi = null;   // lowest / highest node of each element on the vertical axis (centred)
 let nodeElemCount = null;
 let objs = {};                // three.js objects of the current model
 let segElem = null, segNodes = null, triElem = null, triNodes = null;
@@ -209,7 +211,20 @@ let HS = [];                  // half-spaces of the range: keep n.p <= c (centre
 let clipPlanes = [];
 let regionEps = 1e-9;
 let special = null;           // plan or elevation view: {kind: 'plan', k} | {kind: 'elev', title}
-let savedView = null;         // range and slab display before the plan / elevation view
+let savedView = null;         // range, slab display, view mode and camera before the plan / elevation view
+let planLock = true;          // plan: the camera looks straight down and does not rotate
+let kindPlanVisible = null;   // member types ticked in plan views (each view keeps its own ticks)
+let planBB = null;            // plan: box of the shown members (centred coordinates)
+// left out of plans at first (ticks in "Show" or in the legends)
+const PLAN_HIDDEN_KINDS = new Set(['Slab strip', 'Rigid arm', 'Rigid frame (star)', 'Floor mass', 'Shear link', 'Vertical tie',
+  'Coupling-beam shear link', 'Rotation spring', 'Hinge', 'Link', 'Point element']);
+const inPlan = () => special?.kind === 'plan';
+const visKey = () => (inPlan() ? 'plan' : viewMode);   // which set of layer ticks applies
+const kindOn = (i) => (inPlan() ? kindPlanVisible[i] : kindVisible[i]);
+function layersModeNote() {
+  $('layers-mode-note').textContent = inPlan() ? 'Ticks apply to plan views (member types too); each view keeps its own.'
+    : `Ticks apply to the ${viewMode === 'solid' ? 'Extruded' : 'Lines'} view; each view keeps its own.`;
+}
 let drawing = null;           // drawing a section line: {pts: [], z}
 
 const elemKey = (kind, i) => kind + ':' + i;
@@ -231,6 +246,7 @@ function clearScene() {
 
 function buildScene(geo, up = null) {
   clearScene();
+  special = null; savedView = null; planBB = null;
   G = geo;
   const xyz = geo.nodes.xyz;
   NN = geo.nodes.names.length;
@@ -238,7 +254,9 @@ function buildScene(geo, up = null) {
   NE = E.names.length;
   UI = AN.upIndex(up || (geo.up === 'y' ? 'y' : 'z'));
   $('up-axis').value = UI === 1 ? 'y' : 'z';
-  lengthUnit = String((geo.info || []).find((r) => /^Length_Unit$/i.test(r.k))?.v ?? '');
+  const unitOf = (re) => String((geo.info || []).find((r) => re.test(r.k))?.v ?? '');
+  lengthUnit = unitOf(/^Length_Unit$/i); forceUnit = unitOf(/^Force_Unit$/i); stressUnit = unitOf(/^Stress_Unit$/i);
+  solidOf = null;
   // bounding box and centre (positions are stored centred for float precision)
   const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
   for (let i = 0; i < NN; i++) for (let k = 0; k < 3; k++) {
@@ -261,11 +279,15 @@ function buildScene(geo, up = null) {
   range.lo = range.hi = range.slice = null; range.box = [[null, null], [null, null]];
   special = savedView = drawing = null; HS = []; clipPlanes = [];
   elemCent = new Float32Array(NE * 3); nodeElemCount = new Int32Array(NN);
+  elemZlo = new Float32Array(NE).fill(Infinity); elemZhi = new Float32Array(NE).fill(-Infinity);
   for (let e = 0; e < NE; e++) {
     const a = E.offsets[e], b = E.offsets[e + 1];
     for (let j = a; j < b; j++) {
       const n = E.conn[j]; nodeElemCount[n]++;
       for (let k = 0; k < 3; k++) elemCent[3 * e + k] += P[3 * n + k] / (b - a);
+      const z = P[3 * n + UI];
+      if (z < elemZlo[e]) elemZlo[e] = z;
+      if (z > elemZhi[e]) elemZhi[e] = z;
     }
   }
 
@@ -351,11 +373,11 @@ function buildScene(geo, up = null) {
   // nodes and one-node elements head the layer list, so points can be switched off like any overlay
   const nodesOn = $('show-nodes').checked;
   const pts = [{ group: 'Points', label: 'Nodes', color: '#b8c0ca', glyph: 'dot', obj: objs.nodes, pick: null,
-    n: NN, note: '', vis: { lines: nodesOn, solid: nodesOn }, key: 'nodes' }];
+    n: NN, note: '', vis: { lines: nodesOn, solid: nodesOn, plan: false }, key: 'nodes' }];
   if (pointElems.length) {
     pts.push({ group: 'Points', label: 'Point elements (one node, e.g. lumped masses)', color: '#d8dde4', glyph: 'dot',
       obj: objs.pointElems, pick: null, n: pointElems.length, note: 'drawn as ● in their element colour',
-      vis: { lines: true, solid: true }, key: 'pointElems' });
+      vis: { lines: true, solid: true, plan: false }, key: 'pointElems' });
   }
   layers.unshift(...pts);
 
@@ -383,17 +405,32 @@ function liftFromSections() {
 }
 
 // ------------------------------------------------------------------ analysis: member types, levels, grids, checks
+// Saved as {v: 2, rows}. A table saved before version 2 (a plain array of rows)
+// gets the prefixes added to the defaults since, unless it already has them.
 function prefixTable() {
   const t = store.get('seismoview-prefixes');
-  return Array.isArray(t) && t.every((r) => Array.isArray(r) && r.length === 2) ? t : AN.DEFAULT_PREFIXES;
+  const ok = (rows) => Array.isArray(rows) && rows.every((r) => Array.isArray(r) && r.length === 2);
+  if (t && t.v >= 2 && ok(t.rows)) return t.rows;
+  if (!ok(t)) return AN.DEFAULT_PREFIXES;
+  const have = new Set(t.map(([p]) => String(p).toUpperCase()));
+  return t.concat(AN.DEFAULT_PREFIXES.filter(([p]) => AN.PREFIXES_ADDED_V2.includes(p) && !have.has(p)));
 }
 
 function computeKinds() {
   MK = AN.memberKinds(G, UI, prefixTable());
   kindVisible = MK.kinds.map(() => true);
+  kindPlanVisible = MK.kinds.map((k) => !PLAN_HIDDEN_KINDS.has(k.name));
   isSlab = new Uint8Array(NE);
   const slab = new Set(MK.kinds.map((k, i) => (/slab/i.test(k.name) ? i : -1)).filter((i) => i >= 0));
   for (let e = 0; e < NE; e++) if (slab.has(MK.kind[e])) isSlab[e] = 1;
+}
+
+// grid lines: numbers across the first plan axis, letters across the second, in order
+function gridLabels(grids) {
+  const letters = (i) => (i < 26 ? '' : letters(Math.floor(i / 26) - 1)) + String.fromCharCode(65 + (i % 26));
+  for (const j of [0, 1]) {
+    grids.filter((g) => g.axis === j).sort((a, b) => a.v - b.v).forEach((g, i) => { g.label = j === 0 ? String(i + 1) : letters(i); });
+  }
 }
 
 function levelKey() {
@@ -412,6 +449,7 @@ function analyse() {
   LV.levels.sort((a, b) => a.z - b.z);
   computeClearances();
   GRIDS = AN.detectGrids(G, UI);
+  gridLabels(GRIDS);
   CHECKS = AN.modelChecks(G, UI, MK);
 }
 
@@ -515,15 +553,19 @@ const elemShown = (e) => elemVis[e] === 1 && !(isSlab[e] && hasSolid[e] && slabH
 
 function computeVisibility() {
   const E = G.elements, filt = filterOn();
-  const typesOff = typeVisible.some((v) => !v), kindsOff = kindVisible.some((v) => !v);
+  const typesOff = typeVisible.some((v) => !v), kindsOff = MK.kinds.some((_, i) => !kindOn(i));
   let anyHidden = false;
+  // plan: members that start at the plan's level and go up belong to the storey above
+  // (the clearance above the level would show their first bit, which picking would find)
+  const cut = inPlan() ? LV.levels[special.k].z - center.getComponent(UI) : null, tol = 1e-5 * radius;
   for (let e = 0; e < NE; e++) {
-    let v = typeVisible[E.type[e]] && kindVisible[MK.kind[e]] && !hiddenE[e] && (!isoE || isoE[e] === 1);
+    let v = typeVisible[E.type[e]] && kindOn(MK.kind[e]) && !hiddenE[e] && (!isoE || isoE[e] === 1);
     if (hiddenE[e]) anyHidden = true;
     if (v && filt) v = inRegion(elemCent[3 * e], elemCent[3 * e + 1], elemCent[3 * e + 2]);
+    if (v && cut !== null && elemZlo[e] >= cut - tol && elemZhi[e] > cut + tol) v = false;
     elemVis[e] = v ? 1 : 0;
   }
-  visFilterOn = !!isoE || anyHidden || typesOff || kindsOff || filt || slabHiddenNow();
+  visFilterOn = !!isoE || anyHidden || typesOff || kindsOff || filt || slabHiddenNow() || cut !== null;
   if (!visFilterOn) { nodeVis.fill(1); return; }
   nodeVis.fill(0);
   for (let e = 0; e < NE; e++) {
@@ -571,6 +613,7 @@ function applyVisibility() {
   rebuildCaps();
   showHighlight();
   labelItems = null;
+  if (inPlan()) { planBB = visibleBox(); updatePlanLegend(); }
   updateSelBar();
   updateRangeNote();
   requestRender();
@@ -662,7 +705,7 @@ function addLayer(group, label, color, gl, obj, pick, n, note = '', opts = {}) {
   obj.renderOrder = obj.isPoints ? 5 : 2;
   scene.add(obj);
   const l = { group, label, color, glyph: gl, obj, pick, n: n ?? pick.ids.length, note,
-    vis: { lines: opts.lines ?? true, solid: opts.solid ?? true }, own: opts.own || null,
+    vis: { lines: opts.lines ?? true, solid: opts.solid ?? true, plan: opts.plan ?? false }, own: opts.own || null,
     ownKind: opts.ownKind || 'node', pickOwn: opts.pickOwn || opts.own || null, unit: obj.isPoints ? 1 : 2 };
   layers.push(l);
   return l;
@@ -767,7 +810,7 @@ function buildLayers(geo) {
     const pos = new Float32Array(out);
     addLayer('Constraints', 'Diaphragm outlines', '#3fe0d0', 'line', linesObj(pos, '#3fe0d0', 0.85, true),
       { segs: pos, kind: 'constraint', ids: oids }, ndia, 'outline of each diaphragm\'s nodes in plan, at the master node',
-      { own: Int32Array.from(oown) });
+      { own: Int32Array.from(oown), plan: true });
   }
   // nodal loads: arrows of fixed length (values are in the properties); hidden at first in the extruded view
   const Ld = geo.loads || { cats: [], cat: [], node: [], dof: [], value: [] };
@@ -841,15 +884,15 @@ function buildLayers(geo) {
   if (zeroElems.length) {
     layers.push({ group: 'Element ends', label: 'Zero-length elements (links, springs)', color: '#d8dde4', glyph: 'xbox',
       obj: objs.zeroElems, pick: null, n: zeroElems.length, note: 'drawn as ⊠ in their element colour',
-      vis: { lines: true, solid: true }, key: 'zeroElems' });
+      vis: { lines: true, solid: true, plan: false }, key: 'zeroElems' });
   }
 }
 
-const layerOn = (l) => !!l && l.vis[viewMode];
+const layerOn = (l) => !!l && l.vis[visKey()];
 const layerByKey = (key) => layers.find((x) => x.key === key);
 
 function setLayerVisible(l, v) {
-  l.vis[viewMode] = v; l.obj.visible = v;
+  l.vis[visKey()] = v; l.obj.visible = v;
   if (l.cb) l.cb.checked = v;
   if (l.key === 'nodes') $('show-nodes').checked = v;
   labelItems = null;
@@ -858,7 +901,7 @@ function setLayerVisible(l, v) {
 
 function toggleLayer(key) {
   const l = layerByKey(key);
-  if (l) setLayerVisible(l, !l.vis[viewMode]);
+  if (l) setLayerVisible(l, !l.vis[visKey()]);
 }
 
 function buildLayerLegend() {
@@ -870,7 +913,7 @@ function buildLayerLegend() {
       const h = document.createElement('div'); h.className = 'grp'; h.textContent = group; box.appendChild(h);
     }
     const lab = document.createElement('label');
-    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = l.vis[viewMode];
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = l.vis[visKey()];
     l.cb = cb;
     cb.onchange = () => setLayerVisible(l, cb.checked);
     const sw = document.createElement('span'); sw.className = 'sw glyph'; sw.style.color = l.color;
@@ -881,7 +924,7 @@ function buildLayerLegend() {
     if (l.note) { const d = document.createElement('div'); d.className = 'note'; d.textContent = l.note; box.appendChild(d); }
   }
   if (!layers.length) box.textContent = '(none in this model)';
-  $('layers-mode-note').textContent = `Ticks apply to the ${viewMode === 'solid' ? 'Extruded' : 'Lines'} view; each view keeps its own.`;
+  layersModeNote();
 }
 
 // ------------------------------------------------------------------ extruded view
@@ -1086,10 +1129,11 @@ function setMode(mode, user = true) {
   }
   if (objs.solid) objs.solid.visible = objs.solidEdges.visible = mode === 'solid';
   if (user && mode === 'solid' && !objs.solid) status('No extruded shapes in this model: ' + (G.solid?.note || 'no section dimensions known'));
-  for (const l of layers) { l.obj.visible = l.vis[mode]; if (l.cb) l.cb.checked = l.vis[mode]; }
+  const key = visKey();
+  for (const l of layers) { l.obj.visible = l.vis[key]; if (l.cb) l.cb.checked = l.vis[key]; }
   const nl = layerByKey('nodes');
-  if (nl) $('show-nodes').checked = nl.vis[mode];
-  $('layers-mode-note').textContent = `Ticks apply to the ${mode === 'solid' ? 'Extruded' : 'Lines'} view; each view keeps its own.`;
+  if (nl) $('show-nodes').checked = nl.vis[key];
+  layersModeNote();
   LIFT.value = mode === 'solid' && objs.solid ? solidLift : 0;
   applyVisibility();
 }
@@ -1147,6 +1191,8 @@ function viewDir(v) {
 
 function setView(v) {
   if (!controls) return;
+  if (inPlan() && planLock && v !== 'top' && v !== 'fit') setPlanLock(false);
+  if (inPlan() && (v === 'fit' || v === 'top')) { fitPlan(); return; }
   if (v === 'top' || v === 'front' || v === 'side') setProjection('ortho');
   fitVisible(v === 'fit' ? null : viewDir(v));
 }
@@ -1279,11 +1325,12 @@ function drawLabels(w, h) {
   const g = lc.getContext('2d');
   g.setTransform(1, 0, 0, 1, 0, 0);
   g.clearRect(0, 0, lc.width, lc.height);
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (G && inPlan()) drawPlanGrids(g, w, h);
   if (!G || labelMode === 'off') { $('label-note').textContent = ''; return; }
   if (!labelItems) { labelItems = buildLabelItems(); $('label-note').textContent = labelItems.note; }
   const { pos, text } = labelItems;
   if (!text.length) return;
-  g.scale(dpr, dpr);
   g.font = '11px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
   g.lineWidth = 3; g.strokeStyle = 'rgba(10,12,14,0.85)'; g.fillStyle = '#e8edf3';
   const pr = projector(), A = [0, 0, 0, 0];
@@ -1627,6 +1674,7 @@ function setSelection(items, mode = 'replace') {
 }
 
 function select(kind, i, focus) {
+  if (focus && inPlan()) { const k = planLevelFor(kind, i); if (k >= 0 && k !== special.k) enterPlan(k); }
   setSelection([{ kind, i }], 'replace');
   if (focus) {
     const pts = itemNodes(kind, i).map(nodeVec);
@@ -1694,6 +1742,7 @@ function updateSelBar() {
   $('sb-isolate').disabled = $('sb-hide').disabled = $('sb-zoom').disabled = !ne && !n;
   $('sb-showall').disabled = !isoE && !nh;
   $('sb-back').disabled = !visStack.length;
+  placeBars();
 }
 
 // ------------------------------------------------------------------ isolate, hide, show all, invert, back
@@ -1774,10 +1823,24 @@ const isModelKind = (k) => k === 'node' || k === 'element' || k === 'constraint'
 function openLink(kind, i) { if (isModelKind(kind)) select(kind, i, true); else inspect(kind, i); }
 
 // sections: [{title, rows: [{k, v, s, n, link, act}]}]; head: DOM nodes shown first
-function renderSections(sections, linkElements, head = []) {
+// raw: {title, sections} drawn below, collapsed (open state kept between items)
+let rawOpen = false;
+function renderSections(sections, linkElements, head = [], raw = null) {
   const box = $('props');
   box.innerHTML = '';
   for (const h of head) box.appendChild(h);
+  renderInto(box, sections, linkElements);
+  if (raw?.sections?.length) {
+    const d = document.createElement('details'); d.className = 'raw'; d.open = rawOpen;
+    d.ontoggle = () => { rawOpen = d.open; };
+    const sm = document.createElement('summary'); sm.textContent = raw.title; d.appendChild(sm);
+    renderInto(d, raw.sections, linkElements);
+    box.appendChild(d);
+  }
+}
+
+const BADGE = { inf: 'unverified', raw: 'raw', der: 'derived' };
+function renderInto(box, sections, linkElements) {
   for (const s of sections) {
     const h = document.createElement('h3'); h.textContent = s.title; box.appendChild(h);
     const tb = document.createElement('table');
@@ -1808,15 +1871,16 @@ function renderSections(sections, linkElements, head = []) {
       } else {
         tv.textContent = text;
       }
-      if (r.s === 'inf' || r.s === 'raw') {
+      if (BADGE[r.s]) {
         const b = document.createElement('span'); b.className = 'badge ' + r.s;
-        b.textContent = r.s === 'inf' ? 'unverified' : 'raw'; if (r.n) b.title = r.n;
+        b.textContent = BADGE[r.s]; if (r.n) b.title = r.n;
         tv.appendChild(b);
       }
       tr.append(tk, tv); tb.appendChild(tr);
     }
     if (!s.rows.length) { const tr = document.createElement('tr'); tr.innerHTML = '<td class="k">(none)</td><td></td>'; tb.appendChild(tr); }
     box.appendChild(tb);
+    if (s.html) { const f = document.createElement('div'); f.className = 'secfig'; f.innerHTML = s.html; box.appendChild(f); }
   }
 }
 
@@ -1846,26 +1910,157 @@ async function showItem(kind, i) {
   try {
     const sections = await backend.details(kind, i);
     if (selItems.length !== 1 || selItems[0].kind !== kind || selItems[0].i !== i || inspecting) return;
-    let extra = [];
     const head = [];
-    if (kind === 'element') extra = elementExtra(i);
-    if (kind === 'constraint') { extra = constraintExtra(i); head.push(constraintActions(i)); }
-    renderSections(extra.concat(sections), kind === 'node', head);
+    if (kind === 'element') renderSections(elementSummary(i, sections), false, head, { title: 'All record fields (as stored in the file)', sections });
+    else if (kind === 'constraint') { head.push(constraintActions(i)); renderSections(constraintExtra(i).concat(sections), false, head); }
+    else renderSections(sections, kind === 'node', head);
     status(label(kind, i));
   } catch (e) {
     $('props').innerHTML = `<p class="error-box">${esc(e.message)}</p>`;
   }
 }
 
-function elementExtra(e) {
-  const ns = elemNodes(e);
-  const rows = [{ k: 'member type', v: MK.kinds[MK.kind[e]].name + (MK.guessed[e] ? ' (guessed from the geometry: the name matches no prefix)' : ' (from the name prefix)') }];
-  if (ns.length === 2) rows.push({ k: 'length', v: +nodeVec(ns[0]).distanceTo(nodeVec(ns[1])).toPrecision(6) });
+// ------------------------------------------------------------------ element summary (Properties panel)
+// Built from the definitions in the payload (defs, elem_class, elem_section,
+// section_materials, solid). Rows marked 'der' carry a meaning worked out from
+// the values, not given by the file; the full record follows, collapsed.
+let solidOf = null;   // element -> index in G.solid.elems
+function solidIndex(e) {
+  if (!solidOf) { solidOf = new Int32Array(NE).fill(-1); (G.solid?.elems || []).forEach((x, k) => { solidOf[x] = k; }); }
+  return solidOf[e];
+}
+const big = (v) => (Math.abs(v) >= 1e4 ? Number((+v).toPrecision(5)).toLocaleString('en-US') : fmtNum(+(+v).toPrecision(6)));
+const withUnit = (v, u) => (u ? `${big(v)} ${u}` : big(v));
+const sig = (v, n) => Number((+v).toPrecision(n)).toLocaleString('en-US', { maximumFractionDigits: 6 });
+function modulusText(v) {   // force / length²
+  const u = forceUnit && lengthUnit ? `${forceUnit}/${lengthUnit}²` : '';
+  const gpa = forceUnit === 'kN' && lengthUnit === 'm' ? 1e-6 : forceUnit === 'N' && lengthUnit === 'mm' ? 1e-3 : 0;
+  return withUnit(v, u) + (gpa ? ` (${sig(v * gpa, 3)} GPa)` : '');
+}
+function stressText(v) {
+  const mpa = { kPa: 1e-3, Pa: 1e-6 }[stressUnit];
+  return withUnit(v, stressUnit) + (mpa ? ` (${sig(v * mpa, 4)} MPa)` : '');
+}
+// index of the elastic modulus in a material's Properties (SeismoStruct's parameter lists)
+const MATERIAL_E = { con_ma: 2, stl_mp: 0 };
+
+function grossProps(pr) {   // gross section properties of a profile (h along the height direction)
+  if (!pr) return null;
+  if (pr.shape === 'circle') {
+    const r = pr.d / 2, I = Math.PI * r ** 4 / 4;
+    return { A: Math.PI * r * r, Ih: I, Iw: I, J: 2 * I };
+  }
+  const h = pr.h, b = pr.b, a = Math.max(h, b), c = Math.min(h, b);
+  return { A: h * b, Ih: b * h ** 3 / 12, Iw: h * b ** 3 / 12,
+    J: a * c ** 3 * (1 / 3 - 0.21 * (c / a) * (1 - c ** 4 / (12 * a ** 4))) };
+}
+
+function directionText(d) {
+  const i = [0, 1, 2].reduce((m, k) => (Math.abs(d[k]) > Math.abs(d[m]) ? k : m), 0);
+  return Math.abs(d[i]) > 0.9999 ? `along global ${'XYZ'[i]}` : `(${d.map((v) => +v.toFixed(3)).join(', ')})`;
+}
+
+// OpenSees elastic members carry their stiffness inputs themselves (fields of the element record)
+const OS_INPUTS = [['E', 'E (elastic modulus)'], ['G', 'G (shear modulus)'], ['A', 'A (area)'], ['Jx', 'J (torsion constant)'],
+  ['Iy', 'Iy (about local y)'], ['Iz', 'Iz (about local z)'], ['Avy', 'Avy (shear area, local y)'], ['Avz', 'Avz (shear area, local z)']];
+
+function elementSummary(e, record = []) {
+  const out = [], ns = elemNodes(e), E = G.elements;
+  const member = [{ k: 'member type', v: MK.kinds[MK.kind[e]].name + (MK.guessed[e] ? ' (guessed from the geometry: the name matches no prefix)' : '') },
+    { k: 'element type', v: E.types[E.type[e]] }];
+  if (ns.length === 2) member.push({ k: 'length', v: withUnit(+nodeVec(ns[0]).distanceTo(nodeVec(ns[1])).toPrecision(6), lengthUnit) });
   const where = storeyText(absZ(elemCent[3 * e + UI]));
-  if (where) rows.push({ k: 'level', v: where });
-  if (!elemShown(e)) rows.push({ k: 'shown', v: 'no (hidden, filtered or switched off in the legend)' });
-  return [{ title: 'Member', rows },
-    { title: 'Nodes', rows: ns.map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) }];
+  if (where) member.push({ k: 'level', v: where });
+  if (!elemShown(e)) member.push({ k: 'shown', v: 'no (hidden, filtered or switched off in the legend)' });
+  out.push({ title: 'Member', rows: member });
+
+  // section: size, drawing, orientation, bars
+  const si = G.elem_section?.[e] ?? -1, S = G.defs?.section, k = solidIndex(e);
+  const pi = k >= 0 ? G.solid.prof[k] : si >= 0 ? (G.section_profile?.[si] ?? -1) : -1;
+  const pr = pi >= 0 ? G.solid?.profiles?.[pi] : null;
+  if (S && si >= 0) {
+    const row = S.rows[si], rows = [{ k: defTitle('section'), v: S.names[si], link: ['section', si] }], more = [];
+    S.cols.forEach((c, j) => {
+      if (c === 'Materials' || /^Dimension_ID/.test(c)) return;   // sizes: shown as "size" when understood
+      if (c === 'Type') rows.push({ k: 'type', v: row[j] });
+      else if (/^Longitudinal bars/.test(c)) more.push({ k: 'longitudinal bars', v: row[j] });
+      else if (/^Stirrups/.test(c)) more.push({ k: 'stirrups (bar, spacing)', v: row[j] });
+      else more.push({ k: c, v: row[j] });
+    });
+    if (pr) rows.push(pr.shape === 'circle' ? { k: 'diameter', v: withUnit(pr.d, lengthUnit) }
+      : { k: 'size', v: `${fmtNum(pr.h)} high × ${fmtNum(pr.b)} wide${lengthUnit ? ' ' + lengthUnit : ''}` });
+    if (k >= 0 && pr?.shape !== 'circle') rows.push({ k: 'height direction', v: directionText([0, 1, 2].map((c) => G.solid.dir[3 * k + c])) });
+    out.push({ title: 'Section', rows: rows.concat(more), html: pr ? sectionSvg(pr, lengthUnit) : '' });
+  }
+
+  // materials of the section
+  const M = G.defs?.material, mats = si >= 0 ? (G.section_materials?.[si] || []) : [];
+  if (M && mats.length) {
+    const cT = M.cols.indexOf('Type'), cS = M.cols.indexOf('MeanStrength'), cP = M.cols.indexOf('Properties'), rows = [];
+    for (const mi of mats) {
+      const r = M.rows[mi], type = cT >= 0 ? r[cT] : '';
+      rows.push({ k: type ? `material (${type})` : 'material', v: M.names[mi], link: ['material', mi] });
+      if (cS >= 0 && r[cS] !== '' && r[cS] != null) rows.push({ k: '· mean strength', v: stressText(+r[cS]) });
+      const ie = MATERIAL_E[type];
+      if (ie !== undefined && cP >= 0 && Array.isArray(r[cP]) && r[cP][ie] !== undefined) {
+        rows.push({ k: '· E', v: stressText(+r[cP][ie]), s: 'der',
+          n: `MaterialProperty${ie}: the elastic modulus in the ${type} parameter list` });
+      }
+    }
+    out.push({ title: 'Materials (of the section)', rows });
+  }
+
+  // stiffness from the element class
+  const ci = G.elem_class?.[e] ?? -1, Cd = G.defs?.class;
+  if (Cd && ci >= 0) {
+    const row = Cd.rows[ci], cK = Cd.cols.indexOf('Kind'), cV = Cd.cols.indexOf('Values');
+    const kind = cK >= 0 ? row[cK] : '', vals = cV >= 0 && Array.isArray(row[cV]) ? row[cV] : null;
+    const rows = [{ k: defTitle('class'), v: Cd.names[ci], link: ['class', ci] }];
+    if (kind) rows.push({ k: 'class type', v: kind });
+    const F = forceUnit, Lu = lengthUnit;
+    if (kind === 'elfrm' && vals?.length >= 4) {
+      const gp = grossProps(pr);
+      const terms = [['EA', gp?.A, F, 'E'], ['EI, height direction (b·h³/12)', gp?.Ih, F && Lu ? `${F}·${Lu}²` : '', 'E'],
+        ['EI, width direction (h·b³/12)', gp?.Iw, F && Lu ? `${F}·${Lu}²` : '', 'E'], ['GJ', gp?.J, F && Lu ? `${F}·${Lu}²` : '', 'G']];
+      terms.forEach(([lab, , u], j) => rows.push({ k: lab, v: withUnit(vals[j], u), s: 'der',
+        n: `Parameter${j} of the element class; what it is was worked out from the values (it follows the gross section property), not given by the file` }));
+      if (gp && /rigid/i.test(MK.kinds[MK.kind[e]].name)) {
+        rows.push({ k: 'effective modulus', v: 'not shown: a rigid member (stiffness set very large on purpose)' });
+      } else if (gp) {
+        rows.push({ k: 'effective modulus', v: '= stiffness ÷ gross section property' });
+        terms.forEach(([lab, g, , m], j) => rows.push({ k: `· ${m} from ${lab.split(',')[0]}${j === 1 ? ' (h)' : j === 2 ? ' (b)' : ''}`, v: modulusText(vals[j] / g) }));
+      }
+    } else if (kind === 'linLink' && vals?.length === 6) {
+      ['x', 'y', 'z', 'rx', 'ry', 'rz'].forEach((d, j) => rows.push({ k: `stiffness, local ${d}`,
+        v: withUnit(vals[j], F && Lu ? (j < 3 ? `${F}/${Lu}` : `${F}·${Lu}/rad`) : ''), s: 'der',
+        n: `Damping_Parameter_${j} in the XML export; the six values act as the spring stiffnesses (worked out from the values)` }));
+    } else if (vals) rows.push({ k: 'values', v: vals.map((v) => big(v)).join(', ') });
+    Cd.cols.forEach((c, j) => { if (j !== cK && j !== cV && c !== 'Section') rows.push({ k: c, v: row[j] }); });
+    out.push({ title: kind === 'elfrm' || kind === 'linLink' ? 'Stiffness (element class)' : 'Element class', rows });
+  }
+
+  // OpenSees: stiffness inputs given on the element itself
+  const own = record.find((x) => x.title === 'Element')?.rows || [];
+  const inputs = OS_INPUTS.map(([f, lab]) => [lab, own.find((r) => r.k === f)?.v]).filter(([, v]) => typeof v === 'number');
+  if (inputs.length) out.push({ title: 'Stiffness (inputs of the element)', rows: inputs.map(([k, v]) => ({ k, v: big(v) })) });
+
+  // ends: releases and rigid offsets
+  const ends = [], R = G.releases, ri = R?.elems ? R.elems.indexOf(e) : -1;
+  if (ri >= 0) {
+    const f = String(R.flags[ri]);
+    for (let j = 0; j < f.length; j++) if (f[j] === '1') ends.push({ k: R.labels?.[j] || `release ${j}`, v: 'released' });
+    if (R.labels?.some((l) => /^Release_\d+$/.test(l))) {
+      ends.push({ k: 'note', v: 'flag names as the file gives them; which end and direction each one is has not been worked out yet' });
+    }
+  } else if (R) ends.push({ k: 'releases', v: 'none' });
+  const O = G.end_offsets, oi = O?.elems ? O.elems.indexOf(e) : -1;
+  if (oi >= 0) {
+    const d = Array.from(O.d.slice(6 * oi, 6 * oi + 6)).map((v) => fmtNum(+v.toPrecision(6)));
+    ends.push({ k: 'rigid end offsets', v: `node 1 (${d.slice(0, 3).join(', ')}), node 2 (${d.slice(3).join(', ')})`, s: 'inf' });
+  } else if (O && ns.length === 2) ends.push({ k: 'rigid end offsets', v: 'none' });
+  if (ends.length) out.push({ title: 'Ends', rows: ends });
+  out.push({ title: 'Nodes', rows: ns.map((n, j) => ({ k: `node ${j + 1}`, v: G.nodes.names[n], link: ['node', n] })) });
+  return out;
 }
 
 function constraintGeom(i) {
@@ -2063,7 +2258,7 @@ function updateRangeNote() {
 }
 
 function rangeChanged(fromUser = true) {
-  if (fromUser && special) { special = null; savedView = null; updateViewbar(); }
+  if (fromUser && special) leaveSpecial(false);
   computeHS();
   applyVisibility();
   syncRangeUI();
@@ -2119,32 +2314,51 @@ function levelsChanged() {
   updateViewbar();
 }
 
+let levelEdit = false;   // Levels tab: rename / remove / add shown
 function buildLevels() {
   const L = LV.levels, ax = ['x', 'y', 'z'][UI];
   $('levels-src').textContent = LV.edited ? 'Edited in this browser (saved for this file).'
     : L.length ? `Detected from ${LV.source}${L.some((l) => l.base) ? ' and the lowest supports (base)' : ''}.` : 'No levels found.';
+  $('level-editbar').hidden = !levelEdit;
+  $('level-edit').checked = levelEdit;
   const tb = $('levels');
-  tb.innerHTML = `<tr><th>Name</th><th>${ax}</th><th>Storey</th><th></th></tr>`;
-  L.forEach((l, k) => {
-    const tr = document.createElement('tr');
-    const tn = document.createElement('td'), inp = document.createElement('input');
-    inp.value = l.name; inp.className = 'lname'; inp.spellcheck = false;
-    inp.onchange = () => { l.name = inp.value.trim() || l.name; saveLevels(); levelsChanged(); };
-    tn.appendChild(inp);
+  tb.classList.toggle('editing', levelEdit);
+  tb.innerHTML = `<tr><th>Level</th><th>${ax}</th><th>Storey</th>${levelEdit ? '<th></th>' : ''}</tr>`;
+  for (let k = L.length - 1; k >= 0; k--) {   // top level first, as in a building
+    const l = L[k], tr = document.createElement('tr');
+    tr.className = inPlan() && special.k === k ? 'on' : '';
+    tr.dataset.k = k;
+    const tn = document.createElement('td');
+    if (levelEdit) {
+      const inp = document.createElement('input');
+      inp.value = l.name; inp.className = 'lname'; inp.spellcheck = false;
+      inp.onchange = () => { l.name = inp.value.trim() || l.name; saveLevels(); levelsChanged(); };
+      tn.appendChild(inp);
+    } else {
+      tn.textContent = l.name; tn.className = 'lname';
+      tr.title = `Plan of ${l.name}`;
+      tr.onclick = () => enterPlan(k);
+    }
     const tz = document.createElement('td'); tz.className = 'num'; tz.textContent = fmtNum(+l.z.toPrecision(7));
     const th = document.createElement('td'); th.className = 'num'; th.textContent = k ? fmtNum(+(l.z - L[k - 1].z).toPrecision(5)) : '';
-    const ta = document.createElement('td'); ta.className = 'acts';
-    const bp = document.createElement('button'); bp.textContent = 'Plan'; bp.title = 'Plan view of this level, with the storey below';
-    bp.onclick = () => enterPlan(k);
-    const bx = document.createElement('button'); bx.textContent = '×'; bx.title = 'Remove this level';
-    bx.onclick = () => { L.splice(k, 1); saveLevels(); levelsChanged(); };
-    ta.append(bp, bx);
-    tr.append(tn, tz, th, ta); tb.appendChild(tr);
-  });
+    tr.append(tn, tz, th);
+    if (levelEdit) {
+      const ta = document.createElement('td'); ta.className = 'acts';
+      const bx = document.createElement('button'); bx.textContent = '×'; bx.title = 'Remove this level';
+      bx.onclick = () => { L.splice(k, 1); saveLevels(); levelsChanged(); };
+      ta.append(bx); tr.appendChild(ta);
+    }
+    tb.appendChild(tr);
+  }
   for (const sel of [$('range-from'), $('range-to')]) fillLevelSelect(sel, true);
   fillLevelSelect($('plan-level'), false);
   fillLevelSelect($('sbl-from'), false); fillLevelSelect($('sbl-to'), false);
+  const pick = $('plan-pick');
+  pick.innerHTML = '<option value="">Plans…</option>' + L.map((l, k) => [l, k]).reverse()
+    .map(([l, k]) => `<option value="${k}">${esc(l.name)} · ${fmtNum(+l.z.toPrecision(6))}</option>`).join('');
+  pick.disabled = !L.length;
   buildGrids();
+  buildLevelStrip();
 }
 
 function addLevel() {
@@ -2170,11 +2384,12 @@ function buildGrids() {
   for (const j of [0, 1]) {
     const gs = GRIDS.filter((g) => g.axis === j).sort((a, b) => a.v - b.v);
     if (!gs.length) continue;
-    const h = document.createElement('div'); h.className = 'grp'; h.textContent = `Lines at constant ${ax[pa[j]]}`; box.appendChild(h);
+    const h = document.createElement('div'); h.className = 'grp';
+    h.textContent = `Grid ${j === 0 ? 'numbers' : 'letters'}: lines at constant ${ax[pa[j]]}`; box.appendChild(h);
     const row = document.createElement('div'); row.className = 'gridbtns';
     for (const g of gs) {
       const b = document.createElement('button');
-      b.textContent = fmtNum(+g.v.toPrecision(6)); b.title = `Elevation along ${ax[pa[j]]} = ${fmtNum(g.v)} (${g.n} vertical members on it)`;
+      b.textContent = `${g.label} · ${fmtNum(+g.v.toPrecision(6))}`; b.title = `Elevation along grid ${g.label}, ${ax[pa[j]]} = ${fmtNum(g.v)} (${g.n} vertical members on it)`;
       b.onclick = () => gridElevation(g);
       row.appendChild(b);
     }
@@ -2183,51 +2398,248 @@ function buildGrids() {
 }
 
 // ------------------------------------------------------------------ plan and elevation views
-function enterSpecial() {
-  if (!special) savedView = { range: structuredClone(range), slab: slabMode };
+const camState = () => ({ proj, pos: camera.position.clone(), target: controls.target.clone(), zoom: camera.zoom });
+function restoreCam(c) {
+  if (!c) return;
+  if (c.proj !== proj) setProjection(c.proj);
+  camera.position.copy(c.pos); controls.target.copy(c.target); camera.zoom = c.zoom;
+  camera.lookAt(c.target); camera.updateProjectionMatrix(); controls.update(); requestRender();
 }
 
-function exitSpecial() {
+function enterSpecial() {
+  if (!special) savedView = { range: structuredClone(range), slab: slabMode, mode: viewMode, cam: camState() };
+}
+
+// Undo what a plan changed (view mode, ticks, locked camera). restore: also put
+// back the range, slab display and camera from before the plan / elevation.
+function leaveSpecial(restore) {
   if (!special) return;
-  special = null;
-  if (savedView) {
-    Object.assign(range, savedView.range);
-    if (savedView.slab !== slabMode) setSlabMode(savedView.slab, false);
+  const wasPlan = inPlan(), sv = savedView;
+  special = null; savedView = null; planBB = null;
+  if (sv && restore) {
+    Object.assign(range, sv.range);
+    if (sv.slab !== slabMode) setSlabMode(sv.slab, false);
   }
-  savedView = null;
+  if (wasPlan) { setMode(sv ? sv.mode : viewMode, false); buildKindLegend(); buildLayerLegend(); }
+  makeControls();
+  if (sv && restore) restoreCam(sv.cam);
   computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
+}
+const exitSpecial = () => leaveSpecial(true);
+
+function setPlanLock(lock) {
+  planLock = lock;
+  $('plan-rotate').classList.toggle('on', !lock);
+  if (lock && inPlan()) {   // back to looking straight down, same centre and scale
+    const t0 = controls.target.clone();
+    setProjection('ortho');
+    camera.position.copy(t0).addScaledVector(viewDir('top'), radius * 4);
+    camera.lookAt(t0); camera.updateProjectionMatrix();
+  }
+  makeControls();
+  requestRender();
 }
 
 function updateViewbar() {
-  const vb = $('viewbar');
-  if (!special) { vb.hidden = true; return; }
+  const vb = $('viewbar'), plan = inPlan();
+  $('levelstrip').hidden = !plan;
+  $('planlegend').hidden = !plan;
+  if (!special) {
+    vb.hidden = true; $('plan-show').open = false;
+    for (const tr of $('levels').querySelectorAll('tr.on')) tr.classList.remove('on');
+    placeBars();
+    return;
+  }
   vb.hidden = false;
-  $('vb-plan').hidden = special.kind !== 'plan';
-  if (special.kind === 'plan') {
-    const L = LV.levels, k = special.k;
+  $('vb-plan').hidden = !plan; $('vb-plan-tools').hidden = !plan;
+  if (plan) {
+    const L = LV.levels, k = special.k, ax = ['x', 'y', 'z'][UI];
     $('plan-level').value = String(k);
     $('vb-title').textContent = 'Plan';
-    $('vb-sub').textContent = k > 0 ? `floor and storey below (from ${L[k - 1].name})` : 'lowest level';
+    $('vb-sub').textContent = `${ax} = ${fmtNum(+L[k].z.toPrecision(7))}` +
+      (k > 0 ? ` · storey ${L[k - 1].name}–${L[k].name} (${fmtNum(+(L[k].z - L[k - 1].z).toPrecision(5))})` : ' · lowest level');
+    $('plan-rotate').classList.toggle('on', !planLock);
+    buildLevelStrip();
+    for (const tr of $('levels').querySelectorAll('tr[data-k]')) tr.classList.toggle('on', +tr.dataset.k === k);
   } else {
+    $('plan-show').open = false;
     $('vb-title').textContent = 'Elevation';
     $('vb-sub').textContent = special.title;
   }
+  placeBars();
 }
 
+// the selection bar moves under the view bar when the two would overlap
+function placeBars() {
+  const vb = $('viewbar'), sb = $('selbar'), ls = $('levelstrip');
+  sb.style.top = ''; ls.style.top = '';
+  if (vb.hidden || sb.hidden) return;
+  const a = vb.getBoundingClientRect(), b = sb.getBoundingClientRect(), top = sb.offsetParent?.getBoundingClientRect().top ?? 0;
+  if (a.right + 6 <= b.left) return;
+  sb.style.top = `${a.bottom - top + 4}px`;
+  if (!ls.hidden) ls.style.top = `${sb.getBoundingClientRect().bottom - top + 4}px`;
+}
+
+// Plan of level k: the floor's members and the walls and columns of the storey
+// below, seen straight down (walls and columns show as their footprints).
 function enterPlan(k) {
   const L = LV.levels;
   if (!G || !L.length) { status('No levels: add one in the Levels tab.'); return; }
   k = Math.max(0, Math.min(L.length - 1, k));
-  const first = special?.kind !== 'plan';
+  const first = !inPlan();
+  if (first && special) leaveSpecial(true);   // from an elevation: back to the view before it first
   enterSpecial();
   special = { kind: 'plan', k };
   range.lo = k > 0 ? { z: L[k - 1].z, level: k - 1, side: 1 } : null;
   range.hi = { z: L[k].z, level: k, side: 1 };
   range.slice = null;
-  if (viewMode === 'solid' && slabMode === 'solid') setSlabMode('outline', false);
+  if (first) {
+    planLock = true;
+    const anySolid = !!G.solid?.elems?.length;
+    setMode(anySolid ? 'solid' : viewMode, false);   // also applies the plan's layer ticks
+    if (slabMode === 'solid') setSlabMode('outline', false);
+    buildKindLegend(); buildLayerLegend(); buildPlanShow();
+    makeControls();
+  }
   computeHS(); applyVisibility(); syncRangeUI(); updateViewbar();
-  if (first) { setProjection('ortho'); fitVisible(viewDir('top')); }
-  status(`Plan of ${L[k].name} (${['x', 'y', 'z'][UI]} = ${fmtNum(L[k].z)}): PgUp / PgDn for the next level`);
+  if (first) { setProjection('ortho'); fitPlan(); }
+  status(`Plan of ${L[k].name} (${['x', 'y', 'z'][UI]} = ${fmtNum(L[k].z)}): PgUp / PgDn or the list on the right for other levels`);
+}
+
+function fitPlan() {
+  const bb = planBB || visibleBox(), pa = AN.planAxes(UI);
+  const ext = Math.max(bb[1][pa[0]] - bb[0][pa[0]], bb[1][pa[1]] - bb[0][pa[1]]);
+  const m = GRIDS.length ? PLAN_GRID_OUT * ext : 0, mid = (bb[0][UI] + bb[1][UI]) / 2;
+  const lo = [0, 0, 0], hi = [0, 0, 0];
+  for (const a of pa) { lo[a] = bb[0][a] - m; hi[a] = bb[1][a] + m; }
+  lo[UI] = hi[UI] = mid;
+  fitBox([lo, hi], viewDir('top'));
+  if (proj !== 'ortho') return;
+  // then into the part of the view that the bar, the level list and the legend leave free
+  const w = canvas.clientWidth, h = canvas.clientHeight, cr = canvas.getBoundingClientRect();
+  const edge = (id, side) => { const el = $(id); return el.hidden ? null : el.getBoundingClientRect()[side]; };
+  const pad = 18;
+  const t = Math.max(edge('viewbar', 'bottom') ?? cr.top, edge('selbar', 'bottom') ?? cr.top) - cr.top + pad;
+  const r = (edge('levelstrip', 'left') ?? cr.right) - cr.left - pad;
+  const b = (edge('planlegend', 'top') ?? cr.bottom - 24) - cr.top - pad, l = pad;
+  if (r - l < 120 || b - t < 120) return;   // small window: the plain fit
+  camera.updateMatrixWorld();
+  const R = new V3().setFromMatrixColumn(camera.matrixWorld, 0), U = new V3().setFromMatrixColumn(camera.matrixWorld, 1);
+  const c = controls.target.clone();
+  let W = 0, H = 0;
+  for (const x of [lo[pa[0]], hi[pa[0]]]) for (const y of [lo[pa[1]], hi[pa[1]]]) {
+    const q = [0, 0, 0]; q[pa[0]] = x; q[pa[1]] = y; q[UI] = mid;
+    const d = new V3(...q).sub(c);
+    W = Math.max(W, 2 * Math.abs(d.dot(R))); H = Math.max(H, 2 * Math.abs(d.dot(U)));
+  }
+  const s = Math.min((r - l) / Math.max(W, 1e-9), (b - t) / Math.max(H, 1e-9));   // pixels per model unit
+  camera.zoom = s * 2 * radius / h;   // the ortho camera is 2 * radius / zoom high
+  const shift = R.multiplyScalar(-((l + r) / 2 - w / 2) / s).addScaledVector(U, ((t + b) / 2 - h / 2) / s);
+  controls.target.add(shift); camera.position.add(shift);
+  camera.updateProjectionMatrix(); controls.update(); requestRender();
+}
+
+// the plan that holds an item: the current one if the item lies within its storey,
+// else the lowest level at or above the item's top
+function planLevelFor(kind, i) {
+  const L = LV.levels, zs = itemNodes(kind, i).map((n) => absZ(P[3 * n + UI]));
+  if (!inPlan() || !zs.length || !L.length) return -1;
+  const lo = Math.min(...zs), hi = Math.max(...zs), tol = 1e-6 * radius + 1e-9, k0 = special.k;
+  if (lo >= (k0 > 0 ? L[k0 - 1].z : -Infinity) - tol && hi <= L[k0].z + tol) return k0;
+  const k = L.findIndex((v) => v.z >= hi - tol);
+  return k < 0 ? L.length - 1 : k;
+}
+
+// level list along the right edge of the view, top level first
+function buildLevelStrip() {
+  const box = $('levelstrip'), L = LV.levels;
+  if (!inPlan()) return;
+  box.innerHTML = '';
+  for (let k = L.length - 1; k >= 0; k--) {
+    const b = document.createElement('button');
+    b.className = k === special.k ? 'on' : '';
+    b.innerHTML = `<b>${esc(L[k].name)}</b><span>${fmtNum(+L[k].z.toPrecision(6))}</span>`;
+    b.title = `Plan of ${L[k].name}`;
+    b.onclick = () => enterPlan(k);
+    box.appendChild(b);
+  }
+  box.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+}
+
+// quick ticks for what plans leave out at first
+const PLAN_SHOW = [
+  ['Slab strips', (n) => /slab/i.test(n)],
+  ['Rigid arms', (n) => n === 'Rigid arm'],
+  ['Star rigid frames and floor masses', (n) => n === 'Rigid frame (star)' || n === 'Floor mass' || n === 'Point element'],
+  ['Links and springs', (n) => /link|tie|spring|hinge/i.test(n)],
+];
+const PLAN_LAYERS = [['Nodes', (l) => l.key === 'nodes'], ['Supports', (l) => l.group === 'Supports'],
+  ['Loads', (l) => l.group === 'Loads'], ['Diaphragm outlines', (l) => l.label === 'Diaphragm outlines']];
+function buildPlanShow() {
+  const box = $('plan-show-list'); box.innerHTML = '';
+  if (!G || !kindPlanVisible) return;
+  const add = (label, n, on, set) => {
+    const lab = document.createElement('label'), cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = on;
+    cb.onchange = () => { set(cb.checked); applyVisibility(); buildKindLegend(); buildLayerLegend(); };
+    const sp = document.createElement('span'); sp.textContent = label;
+    const c = document.createElement('span'); c.className = 'n'; c.textContent = n.toLocaleString();
+    lab.append(cb, sp, c); box.appendChild(lab);
+  };
+  for (const [label, test] of PLAN_SHOW) {
+    const ks = MK.kinds.map((k, i) => (test(k.name) ? i : -1)).filter((i) => i >= 0);
+    if (!ks.length) continue;
+    add(label, ks.reduce((s, i) => s + MK.kinds[i].n, 0), ks.some((i) => kindPlanVisible[i]),
+      (v) => { for (const i of ks) kindPlanVisible[i] = v; });
+  }
+  for (const [label, test] of PLAN_LAYERS) {
+    const ls = layers.filter(test);
+    if (!ls.length) continue;
+    add(label, ls.reduce((s, l) => s + l.n, 0), ls.some((l) => l.vis.plan), (v) => { for (const l of ls) setLayerVisible(l, v); });
+  }
+  const note = document.createElement('div'); note.className = 'note';
+  note.textContent = 'All member types and layers: Display tab (its ticks apply to plans while a plan is shown).';
+  box.appendChild(note);
+}
+
+function updatePlanLegend() {
+  const box = $('planlegend');
+  const n = new Int32Array(MK.kinds.length);
+  for (let e = 0; e < NE; e++) if (elemShown(e)) n[MK.kind[e]]++;
+  box.innerHTML = MK.kinds.map((k, i) => (n[i] ? `<span><i style="background:${esc(k.color)}"></i>${esc(k.name)}</span>` : '')).join('') +
+    (GRIDS.length ? '<span class="muted">dashed: grid lines, where walls and columns line up</span>' : '');
+}
+
+// grid lines with numbered bubbles across the plan (screen space); the bubbles
+// sit this fraction of the plan's size outside it
+const PLAN_GRID_OUT = 0.06;
+function drawPlanGrids(g, w, h) {
+  if (!GRIDS.length || !planBB) return;
+  const pa = AN.planAxes(UI), bb = planBB, pr = projector(), A = [0, 0, 0, 0], B = [0, 0, 0, 0];
+  const z = LV.levels[special.k].z - center.getComponent(UI);
+  const ext = Math.max(bb[1][pa[0]] - bb[0][pa[0]], bb[1][pa[1]] - bb[0][pa[1]]), m = PLAN_GRID_OUT * ext + 1e-9;
+  const R = 9, drawn = [];
+  g.save();
+  g.font = 'bold 10px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (const gr of GRIDS) {
+    const a = pa[gr.axis], o = pa[1 - gr.axis], v = gr.v - center.getComponent(a);
+    if (v < bb[0][a] - m || v > bb[1][a] + m) continue;
+    const p = [0, 0, 0], q = [0, 0, 0];
+    p[a] = q[a] = v; p[UI] = q[UI] = z; p[o] = bb[0][o] - m; q[o] = bb[1][o] + m;
+    pr(p[0], p[1], p[2], A); pr(q[0], q[1], q[2], B);
+    if (!A[3] || !B[3]) continue;
+    g.strokeStyle = 'rgba(150,165,185,0.45)'; g.lineWidth = 1; g.setLineDash([6, 4]);
+    g.beginPath(); g.moveTo(A[0], A[1]); g.lineTo(B[0], B[1]); g.stroke(); g.setLineDash([]);
+    for (const S of [A, B]) {
+      if (S[0] < -R || S[0] > w + R || S[1] < -R || S[1] > h + R) continue;
+      if (drawn.some(([x, y]) => (x - S[0]) ** 2 + (y - S[1]) ** 2 < (2 * R + 2) ** 2)) continue;
+      drawn.push([S[0], S[1]]);
+      g.fillStyle = '#1b2027'; g.strokeStyle = '#9aa8b8'; g.lineWidth = 1.2;
+      g.beginPath(); g.arc(S[0], S[1], R, 0, Math.PI * 2); g.fill(); g.stroke();
+      g.fillStyle = '#e8edf3'; g.fillText(gr.label, S[0], S[1] + 0.5);
+    }
+  }
+  g.restore();
 }
 
 function sliceHalf() {
@@ -2237,6 +2649,7 @@ function sliceHalf() {
 
 // elevation looking square-on at the vertical plane through p0 (centred) along unit u
 function enterElevation(p0, u, title) {
+  if (inPlan()) leaveSpecial(true);   // Exit then returns to the view before the plan
   enterSpecial();
   if (savedView && slabMode !== savedView.slab) setSlabMode(savedView.slab, false);
   const m = cross3(u, upVec()), nm = Math.hypot(...m);
@@ -2255,7 +2668,7 @@ function gridElevation(g) {
   const a = pa[g.axis], other = pa[1 - g.axis];
   const p0 = [0, 0, 0]; p0[a] = g.v - center.getComponent(a);
   const u = [0, 0, 0]; u[other] = 1;
-  enterElevation(p0, u, `${ax[a]} = ${fmtNum(+g.v.toPrecision(7))}`);
+  enterElevation(p0, u, `grid ${g.label} (${ax[a]} = ${fmtNum(+g.v.toPrecision(7))})`);
 }
 
 // section line drawn with two clicks in a top view
@@ -2538,7 +2951,7 @@ function openPrefixes() {
 }
 
 function savePrefixes(table) {
-  store.set('seismoview-prefixes', table);
+  store.set('seismoview-prefixes', { v: 2, rows: table });
   if (!G) return;
   computeKinds();
   CHECKS = AN.modelChecks(G, UI, MK);
@@ -2600,7 +3013,7 @@ function buildKindLegend() {
   const box = $('kind-legend'); box.innerHTML = '';
   MK.kinds.forEach((k, i) => {
     const g = k.guessed ? ` <span class="guess">${k.guessed === k.n ? 'guessed' : `${k.guessed.toLocaleString()} guessed`}</span>` : '';
-    legendRow(box, k.color, esc(k.name) + g, k.n, kindVisible[i], (v) => { kindVisible[i] = v; applyVisibility(); },
+    legendRow(box, k.color, esc(k.name) + g, k.n, kindOn(i), (v) => { (inPlan() ? kindPlanVisible : kindVisible)[i] = v; applyVisibility(); buildPlanShow(); },
       k.guessed ? 'guessed: the names match no prefix, so the type comes from the geometry' : '');
   });
   if (!MK.kinds.length) box.textContent = '(no elements)';
@@ -2840,6 +3253,9 @@ $('plan-level').onchange = (e) => enterPlan(+e.target.value);
 $('plan-up').onclick = () => special?.kind === 'plan' && enterPlan(special.k + 1);
 $('plan-down').onclick = () => special?.kind === 'plan' && enterPlan(special.k - 1);
 $('vb-exit').onclick = exitSpecial;
+$('plan-rotate').onclick = () => setPlanLock(!planLock);
+$('plan-pick').onchange = (e) => { if (e.target.value !== '') enterPlan(+e.target.value); e.target.value = ''; };
+$('level-edit').onchange = (e) => { levelEdit = e.target.checked; buildLevels(); };
 $('sel-by').onchange = buildSelectByValue;
 $('sbv-pattern').addEventListener('keydown', (e) => { if (e.key === 'Enter') runSelectBy('replace'); });
 for (const [id, mode] of [['sel-new', 'replace'], ['sel-add', 'add'], ['sel-remove', 'remove'], ['sel-within', 'within']]) {
@@ -2847,7 +3263,7 @@ for (const [id, mode] of [['sel-new', 'replace'], ['sel-add', 'add'], ['sel-remo
 }
 $('drawer-close').onclick = closeDrawer;
 $('drawer-filter').oninput = renderDrawer;
-new ResizeObserver(requestRender).observe($('viewport'));
+new ResizeObserver(() => { requestRender(); placeBars(); }).observe($('viewport'));
 
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;

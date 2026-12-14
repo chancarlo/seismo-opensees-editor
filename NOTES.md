@@ -2,7 +2,7 @@
 
 Read this first when continuing the work in a new session.
 
-## Status (2026-12-12)
+## Status (2026-12-14)
 
 Done (minimal first version):
 - `.spf` reader (`seismoview/spf/`): container, header and version check, block splitting, project
@@ -18,7 +18,7 @@ Done (minimal first version):
   (https://claude.ai/artifact/TPFWjaCF7zJmCb4z1BJG3k, slug d5a8e96e-6e6e-4bf6-8c4e-b30904df70c3).
   Republish after changes with publish_files (slug + base_version). `tests/test_js_parser.py` checks the
   JS parser against the Python reader (needs node). `.py` scripts cannot run in the page.
-- Tests: 95 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
+- Tests: 104 passing (2 skipped on purpose, see "probe pairs" below), including `.spf`↔`.xml` parity on
   three pairs (S52: 13,160 nodes, 18,154 elements, 722 classes, 2,459 constraints, 9,779 loads, 549
   sections: every decoded field matches), JS↔Python parity for `.spf` (node) and `.xml` (headless Chromium).
 - Second round (user: "all elements viewable including points, links, mass, loads; extruded view; releases,
@@ -48,7 +48,12 @@ Done (minimal first version):
     (returns the median of each cluster, a value taken from the data).
   - Member type prefixes (user's convention, from their table): WL wall pier, CL column, BM beam, CB coupling /
     transfer beam, SG slab strip, RA rigid arm, RF rigid frame, LSH shear link, M_LEVEL_ floor mass. An RF
-    element touching a floor mass node is "Rigid frame (star)". Prefix match is case-insensitive, longest
+    element touching a floor mass node is "Rigid frame (star)". Links (second table from the user): zero-length
+    linear springs written by the user's exporter, element name "L" + role code, class `LIN_<code>_<n>` (LIN =
+    linear elastic link class, n only an index): LVT vertical tie (joins coincident nodes where wall piers
+    meet), LCS coupling-beam shear link (carries coupling-beam shear at mid-span), LSH wall shear (in-plane
+    shear spring at the bottom of each wall pier-storey; nonlinear in the user's nonlinear variant), LRS rotation
+    spring and LHG hinge (older options, not used in S78). Prefix match is case-insensitive, longest
     prefix first, and the prefix must end the name's leading letters (`RA` does not match `RAMP1`) unless it
     ends with a non-letter itself (`M_LEVEL_`). Unmatched names (flagged guessed): one node → Point element,
     more than two → Shell / area element, zero length or a link/spring/bearing element type → Link, vertical →
@@ -76,12 +81,35 @@ Done (minimal first version):
     use it. Elevations along a grid line or a drawn line keep a slab of ± slice thickness.
   - Selection: click / Ctrl+click / Shift+drag (window left→right, crossing right→left) / select by;
     multi-selection summary in Properties.
-  - Browser storage (localStorage): `seismoview-prefixes` (the prefix table) and
+  - Browser storage (localStorage): `seismoview-prefixes` (the prefix table, stored as `{v: 2, rows}`; an
+    older plain-array table gets the prefixes added in v2, `PREFIXES_ADDED_V2`, appended when missing) and
     `seismoview-levels:<file name>:<node count>:<element count>:<up axis>` (edited levels).
   - `sectionsvg.js` draws a rect or circle section with dimensions (size in the file's length unit).
   - UI test: `tests/test_viewer_ui.py` runs `tests/ui_smoke.cjs` (headless Chromium) on a synthetic `.spf` and,
-    when present, on S52: no console errors; levels, plan, elevation, selection, isolate/hide/back, range,
-    definitions, checks, labels and the prefix dialog work.
+    when present, on S52 and S78: no console errors; levels, plan, elevation, selection, isolate/hide/back,
+    range, definitions, checks, labels, the prefix dialog and the element summaries work.
+  - Plans (user: "make the plan more intuitive; select a plan to view"): toolbar picker `#plan-pick`, Levels
+    tab rows (top level first; a click opens the plan; inputs only behind "Edit levels"), PgUp / PgDn, and a
+    level list along the view's right edge. A plan switches to Extruded (when there are extruded members) so
+    walls and columns show as footprints, ortho camera straight down, rotation locked (Rotate unlocks), and
+    fits the plan with its grid bubbles into the part of the view the bars leave free. Each view keeps its
+    own ticks (`visKey()` = 'plan' in a plan): plans start without slab strips, rigid arms, star rigid frames,
+    floor masses, links/springs and point elements (`PLAN_HIDDEN_KINDS`; ticks in Show ▾ or the Display
+    tab). Members that start at the plan's level and go up are left out (`elemZlo/elemZhi`), so the
+    clearance above the floor does not show (or let a click pick) the storey above. Grid lines are drawn
+    dashed with bubbles: numbers for lines at constant x, letters for constant y (`gridLabels`, model-wide,
+    so a grid keeps its label on every level). Search or a link to an item outside the plan's storey moves
+    the plan to that item's level (`planLevelFor`). Exit restores the range, slab mode, view mode and camera
+    from before the plan. When the view bar and the selection bar would overlap, the selection bar moves
+    under it (`placeBars`).
+  - Element Properties (user: "section size, material, releases, stiffness modifiers"): a summary built
+    from the definitions (`elementSummary`): member (type, length, storey), section (size, height direction,
+    bars, figure), the section's materials (mean strength, E), stiffness from the element class, ends
+    (releases, rigid offsets), nodes; then the full record collapsed ("All record fields"). Rows marked
+    "derived" carry a meaning worked out from the values (see the class notes in the format section).
+    "Effective modulus" = class stiffness ÷ gross section property (rectangle: A = bh, I = bh³/12, J by the
+    usual series; circle), not shown for rigid members. Columns not understood (e.g. Dimension_ID2) stay in
+    the full record only. OpenSees elastic beams show their own E, G, A, J, Iy, Iz.
 
 - Portable Windows program (user chose "Option A"): `launcher/` (Go, standard library only) embeds the
   browser-only viewer (the artifact files, copied to `launcher/web/` by `tools/build_exe.py`, git-ignored) and
@@ -142,8 +170,16 @@ two values that really differ in the files: Build (5 vs 2) and Weight_Unit (`.sp
 `kN/m3`); `KNOWN_DIFFERENCES` in `tests/test_spf_xml_parity.py` lists them. The orientation rule holds for
 all 23,716 elfrm (+X reference for vertical members, +Z otherwise; deg 0/90/180/270 and 2 at deg=0.0003).
 Without diaphragms the viewer takes the levels from the 34 floor masses (Base -2 m, L1 2 m, L2 7 m, ...,
-137 m). Element names `LVT*` (1,468) and `LCS*` (974), both linLink, match no prefix in the user's table:
-what they stand for is not known yet (ask the user); the viewer shows them as Link (guessed).
+137 m). Element names `LVT*` (1,468) and `LCS*` (974), both linLink, are vertical ties and coupling-beam
+shear links (the user's second table, see the member type prefixes above).
+Stiffness found in S78 (class Parameter0..3 divided by the gross section of the drawn profile): columns and
+coupling beams give E (from EA) of 29.6 or 35.4 GPa (two grades; e.g. 4700√f'c for f'c ≈ 40 and 57 MPa);
+with E from EA as the base, columns EI 0.70, coupling beams and most beams EI 0.20, walls EI in-plane 0.99
+and out-of-plane 0.51 with E from EA itself about half (15–18 GPa), so walls are about 0.5 / 0.5 / 0.26 of
+the gross EA / EI in-plane / EI out-of-plane. Slab strips give 300–550 GPa from EA: their in-plane values are
+not a material stiffness (probably set for the floor diaphragm). The file's concrete material
+(Default_Existing_con_ma, fc 20 MPa, E 21,019 MPa = 4700√20) is not what these values use: E is not an input
+of the elfrm class, the exporter writes the stiffnesses themselves.
 Project_Element_X2/Y2/Z2_orient hold garbage here too (e.g. -6.1e19), shown as stored.
 
 The pairs are NOT committed
@@ -227,9 +263,14 @@ are not `deg=` (e.g. an orientation node) use the stored point unrotated (flagge
 Block 4, element classes: records of each class type in sequence; S52 order elfrm (549), linLink (139),
 lmass (34). The reader checks that counts x sizes equal the block size and otherwise shows the block raw.
 - elfrm, 355 bytes: name wstr @0; @128 one unknown byte (0); Section wstr @129; Parameter0..4 f8 @257..289
-  (4 inf); damping pattern @297; Element_Mass f8 @347 (inf).
-- linLink, 226 bytes: name @0; Damping_Parameter_0..5 f8 @128..168 (XML calls them damping parameters,
-  they look like stiffnesses); damping pattern @176.
+  (4 inf); damping pattern @297; Element_Mass f8 @347 (inf). Meaning worked out from S52/S78 values (not
+  given by the file; the viewer marks it "derived"): Parameter0 = EA, Parameter1 = EI with the section height
+  bending (b·h³/12), Parameter2 = EI the other way (h·b³/12), Parameter3 = GJ; Parameter4 always 0.
+- linLink, 226 bytes: name @0; Damping_Parameter_0..5 f8 @128..168 (XML calls them damping parameters;
+  they act as the six spring stiffnesses, local x, y, z, rx, ry, rz: "derived" in the viewer); damping
+  pattern @176.
+- Material parameter lists (derived from the values): con_ma Properties = [fc, ft, Ec, εc, γ] (E index 2),
+  stl_mp = [Es, fy, μ, R0, A1, A2, A3, A4, ?, γ] (E index 0); `MATERIAL_E` in app.js.
 - lmass, 226 bytes: name @0; Mass_0..5 f8 @128..168; damping pattern @176.
 - damping pattern (50 bytes): Type_of_Damping u8 (3 = No_Damping, only value seen), Mass_Parameter,
   Stiffness_Parameter, Period_1, Damping_Ratio_1, Period_2, Damping_Ratio_2 (f8), Is_Tangent_Stiffness (u8).

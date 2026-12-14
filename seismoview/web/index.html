@@ -25,6 +25,7 @@
     <button data-view="front" title="Front elevation (parallel projection)">Front</button>
     <button data-view="side" title="Side elevation (parallel projection)">Side</button>
   </div>
+  <select id="plan-pick" class="planpick" title="Plan of a level: the floor and the walls and columns below it, seen from above" disabled><option value="">Plans…</option></select>
   <div class="views seg" id="proj-btns" title="Perspective or parallel (orthographic) projection (5)">
     <button data-proj="persp" class="on">Persp</button><button data-proj="ortho">Ortho</button>
   </div>
@@ -103,13 +104,14 @@
       <section>
         <h2>Levels</h2>
         <div id="levels-src" class="note"></div>
+        <p class="note">Click a level for its plan: the floor, and the walls and columns of the storey below seen from above. PgUp / PgDn: next level.</p>
         <table id="levels" class="levels"></table>
-        <div class="row">
+        <label class="opt"><input type="checkbox" id="level-edit"> Edit levels (rename, remove, add)</label>
+        <div id="level-editbar" class="row" hidden>
           <input id="level-z" type="number" step="any" placeholder="height">
           <button id="btn-add-level">Add level</button>
           <button id="btn-redetect" title="Forget the edits and detect the levels again">Detect again</button>
         </div>
-        <p class="note">Plan: the floor and the storey below it. PgUp / PgDn: next level.</p>
       </section>
       <section>
         <h2>Range</h2>
@@ -210,8 +212,11 @@
         <b id="vb-title"></b>
         <span id="vb-plan"><button id="plan-down" title="Level below (PgDn)">▼</button><select id="plan-level"></select><button id="plan-up" title="Level above (PgUp)">▲</button></span>
         <span id="vb-sub" class="muted"></span>
+        <span id="vb-plan-tools"><details id="plan-show" class="planshow"><summary title="What the plan shows">Show ▾</summary><div id="plan-show-list"></div></details><button id="plan-rotate" title="Let the plan rotate in 3D (locked: looking straight down)">Rotate</button></span>
         <button id="vb-exit" title="Back to the range before this view">Exit</button>
       </div>
+      <div id="levelstrip" class="levelstrip" hidden></div>
+      <div id="planlegend" class="planlegend" hidden></div>
       <div id="scalebar" class="scalebar" hidden><div class="bar"></div><span></span></div>
       <div id="hover" class="hover" hidden></div>
       <div id="status" class="status">Open a .spf, .xml or .py model to start.</div>

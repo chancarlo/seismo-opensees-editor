@@ -38,18 +38,44 @@ server.listen(0, '127.0.0.1', async () => {
     await page.click('[data-view=top]');
     await page.click('[data-view=iso]');
     await page.click('[data-tab=levels]');
-    res.levels = await page.$$eval('#levels tr', (rows) => rows.slice(1).map((r) => [r.querySelector('input').value, r.cells[1].innerText]));
-    const plans = await page.$$('#levels button');
-    if (plans.length) {
-      await plans[2 * Math.min(plans.length / 2 - 1, 10)].click();
+    // levels: listed top first; rows are plan links
+    res.levels = await page.$$eval('#levels tr[data-k]', (rows) => rows.sort((a, b) => a.dataset.k - b.dataset.k)
+      .map((r) => [r.cells[0].innerText.trim(), r.cells[1].innerText.trim()]));
+    res.levelsTopFirst = await page.$$eval('#levels tr[data-k]', (rows) => rows.map((r) => +r.dataset.k));
+    await page.check('#level-edit');
+    res.editInputs = await page.$$eval('#levels tr[data-k] input', (i) => i.length);
+    await page.uncheck('#level-edit');
+    res.pickerOptions = await page.$$eval('#plan-pick option', (o) => o.length);
+    if (res.levels.length) {
+      await page.click(`#levels tr[data-k="${Math.min(res.levels.length - 1, 10)}"]`);
       res.plan = [await text('#vb-title'), await text('#vb-sub'), await text('#range-note')];
+      res.planProj = await page.$eval('[data-proj].on', (e) => e.dataset.proj);
+      res.planStrip = await page.$eval('#levelstrip', (e) => (e.hidden ? null : e.querySelector('.on b')?.textContent));
+      res.planLegend = await text('#planlegend');
       await page.keyboard.press('PageDown');
       res.planDown = await page.$eval('#plan-level', (s) => s.selectedOptions[0]?.text);
+      await page.selectOption('#plan-pick', '0');
+      res.planPicked = await page.$eval('#plan-level', (s) => s.selectedOptions[0]?.text);
       await page.click('#vb-exit');
+      res.stripAfterExit = await page.$eval('#levelstrip', (e) => e.hidden);
     }
     const grid = await page.$('#grids .gridbtns button');
     if (grid) { await grid.click(); res.elevation = await text('#vb-sub'); await page.click('#vb-exit'); }
     res.rangeAfterExit = await text('#range-note');
+    // element summaries (names given on the command line)
+    res.elems = {};
+    for (const name of (process.argv[4] || '').split(',').filter(Boolean)) {
+      await page.fill('#search', name);
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => !/Loading/.test(document.getElementById('props').innerText));
+      res.elems[name] = {
+        title: await page.$eval('#props-title', (e) => e.textContent),
+        heads: await page.$$eval('#props > h3', (h) => h.map((x) => x.textContent)),
+        text: await page.$eval('#props', (e) => [...e.children].filter((c) => c.tagName !== 'DETAILS').map((c) => c.innerText).join('\n')),
+        raw: await page.$$eval('#props > details.raw', (d) => d.length),
+      };
+    }
+    await page.keyboard.press('Escape');
     // select all shown, isolate, hide, show all, back
     await page.click('#canvas', { position: { x: 5, y: 5 } });
     await page.keyboard.press('Control+a');

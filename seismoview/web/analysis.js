@@ -64,15 +64,22 @@ export const DEFAULT_PREFIXES = [
   ['WL', 'Wall pier'], ['CL', 'Column'], ['BM', 'Beam'], ['CB', 'Coupling / transfer beam'],
   ['SG', 'Slab strip'], ['RA', 'Rigid arm'], ['RF', 'Rigid frame'], ['LSH', 'Shear link'],
   ['M_LEVEL_', 'Floor mass'],
+  // zero-length linear springs written by the user's exporter: "L" + role code
+  ['LVT', 'Vertical tie'], ['LCS', 'Coupling-beam shear link'], ['LRS', 'Rotation spring'], ['LHG', 'Hinge'],
 ];
+// prefixes added to the defaults after tables could be saved in the browser
+// (version 1 tables get them added once; see prefixTable in app.js)
+export const PREFIXES_ADDED_V2 = ['LVT', 'LCS', 'LRS', 'LHG'];
 // types the geometry rules can produce, and the order of the legend
 export const KIND_ORDER = ['Wall pier', 'Column', 'Beam', 'Coupling / transfer beam', 'Slab strip', 'Brace',
-  'Rigid arm', 'Rigid frame', 'Rigid frame (star)', 'Shear link', 'Link', 'Floor mass', 'Point element',
-  'Shell / area element'];
+  'Rigid arm', 'Rigid frame', 'Rigid frame (star)', 'Shear link', 'Vertical tie', 'Coupling-beam shear link',
+  'Rotation spring', 'Hinge', 'Link', 'Floor mass', 'Point element', 'Shell / area element'];
 export const KIND_COLORS = {
   'Wall pier': '#4e9fe5', 'Column': '#e5864e', 'Beam': '#7ccf6a', 'Coupling / transfer beam': '#e5c84e',
   'Slab strip': '#8fb3c9', 'Brace': '#d36ad3', 'Rigid arm': '#f09bd0', 'Rigid frame': '#e55e6e',
-  'Rigid frame (star)': '#ff9b5c', 'Shear link': '#4ed3c6', 'Link': '#9b8cf0', 'Floor mass': '#f0f0f0',
+  'Rigid frame (star)': '#ff9b5c', 'Shear link': '#4ed3c6', 'Vertical tie': '#b38cff',
+  'Coupling-beam shear link': '#5ce0a0', 'Rotation spring': '#ffd27a', 'Hinge': '#ff7a9a',
+  'Link': '#9b8cf0', 'Floor mass': '#f0f0f0',
   'Point element': '#c9a27a', 'Shell / area element': '#b5d34e',
 };
 const EXTRA_COLORS = ['#a0e7ff', '#ffe066', '#c3f73a', '#ff6b9e', '#7cf2a0', '#d0a8ff'];

@@ -201,6 +201,8 @@ table.keys td { font-size: 12px; padding-bottom: 3px; }
 .viewbar select { padding: 1px 4px; font-size: 12px; }
 #vb-plan { display: inline-flex; gap: 2px; }
 #vb-plan[hidden] { display: none; }
+#vb-plan-tools { display: inline-flex; gap: 4px; align-items: center; }
+#vb-plan-tools[hidden] { display: none; }
 .scalebar { position: absolute; right: 12px; bottom: 8px; display: flex; align-items: center; gap: 6px; color: var(--text);
   text-shadow: 0 0 3px #000; font-size: 12px; pointer-events: none; }
 .scalebar[hidden] { display: none; }
@@ -243,3 +245,42 @@ dialog .spacer { flex: 1; }
 #prefix-dlg { width: min(560px, 92vw); }
 #prefix-dlg .row { display: flex; gap: 8px; }
 .tables button:disabled { opacity: .45; cursor: default; }
+
+/* properties: derived values, collapsed record */
+.badge.der { background: #1d3b4f; color: #8fd0ff; }
+.props details.raw { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 6px; }
+.props details.raw > summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+.props .secfig svg { max-width: 100%; height: auto; }
+
+/* plans */
+.planpick { margin-left: 6px; font-size: 12px; padding: 2px 4px; }
+table.levels tr[data-k] { cursor: pointer; }
+table.levels tr[data-k]:hover td { background: #222831; }
+table.levels.editing tr[data-k] { cursor: default; }
+table.levels tr.on td { background: #24384d; }
+table.levels td.lname { font-weight: 600; }
+.levelstrip { position: absolute; right: 8px; top: 44px; bottom: 44px; overflow-y: auto; display: flex;
+  flex-direction: column; gap: 1px; background: rgba(20, 23, 27, .82); border: 1px solid var(--line);
+  border-radius: 4px; padding: 3px; max-width: 120px; }
+.levelstrip[hidden] { display: none; }
+.levelstrip button { display: flex; justify-content: space-between; gap: 8px; padding: 1px 6px; font-size: 11px;
+  border: 0; background: transparent; text-align: left; }
+.levelstrip button span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.levelstrip button:hover { background: #2a313a; }
+.levelstrip button.on { background: #2f5a85; }
+.levelstrip button.on span { color: #dbe7f3; }
+.planlegend { position: absolute; left: 96px; bottom: 30px; max-width: calc(100% - 240px); display: flex; flex-wrap: wrap;
+  gap: 2px 12px; background: rgba(20, 23, 27, .82); border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px;
+  font-size: 11px; pointer-events: none; }
+.planlegend[hidden] { display: none; }
+.planlegend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.planlegend span { white-space: nowrap; }
+.planshow { position: relative; }
+.planshow > summary { list-style: none; cursor: pointer; padding: 1px 7px; font-size: 12px; border: 1px solid var(--line);
+  border-radius: 3px; background: #232830; }
+.planshow > summary::-webkit-details-marker { display: none; }
+.planshow > div { position: absolute; top: 24px; left: 0; z-index: 5; background: #1b1f24; border: 1px solid var(--line);
+  border-radius: 4px; padding: 6px 8px; width: 270px; display: flex; flex-direction: column; gap: 3px; white-space: normal; }
+.planshow label { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+.planshow label .n { margin-left: auto; color: var(--muted); }
+#plan-rotate.on { background: #2f5a85; }

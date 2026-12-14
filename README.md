@@ -98,7 +98,12 @@ The page has three columns: the left panel (tabs **Display**, **Levels**, **Sele
 ### Select
 
 - Click a node, element, support, constraint or load to see its properties; click the same spot again to
-  cycle through overlapping items. Ctrl+click adds or removes. Esc clears the selection; Ctrl+A selects every
+  cycle through overlapping items. For an element, Properties starts with a summary: member type, length and
+  storey; section size (with a drawing), height direction and bars; the section's materials (strength, E);
+  the stiffness of its element class (EA, EI both ways, GJ, and the effective modulus = stiffness ÷ gross
+  section property); releases and rigid end offsets; nodes. Values whose meaning was worked out from the
+  numbers rather than read from a named field are marked "derived". Every field as stored in the file
+  follows under "All record fields". Ctrl+click adds or removes. Esc clears the selection; Ctrl+A selects every
   visible element.
 - Shift+drag draws a box: left to right selects what is fully inside (window), right to left what the box
   touches (crossing).
@@ -113,12 +118,17 @@ The page has three columns: the left panel (tabs **Display**, **Levels**, **Sele
 ### Levels tab
 
 - Floor levels are found from the rigid diaphragm master nodes; without diaphragms, from floor masses or
-  from the heights of horizontal members. The lowest support level is "Base". Rename, add or remove levels;
-  edits are kept in the browser for that file (**Detect again** goes back to the detected ones).
+  from the heights of horizontal members. The lowest support level is "Base". The list shows the top level
+  first; click a level to open its plan. Tick **Edit levels** to rename, add or remove levels; edits are kept
+  in the browser for that file (**Detect again** goes back to the detected ones).
 - **Range** (From / To level, or typed heights that snap to a level): **Clip** cuts members at the planes
   and draws the cut faces in Extruded mode; **Filter** keeps whole elements whose centre lies in the range.
   An optional section box limits x and y too.
-- **Plan** (click a level, PgUp / PgDn) shows that floor from above with the storey below it.
+- **Plans**: pick one from **Plans…** in the toolbar, click a level in the Levels tab, or use PgUp / PgDn.
+  A plan shows that floor from straight above with the walls and columns of the storey below as footprints,
+  dashed grid lines with numbered / lettered bubbles, a legend, and a level list on the right to jump to
+  another floor. Slab strips, rigid arms, links and floor masses start hidden (**Show ▾** brings them back);
+  **Rotate** lets the plan turn in 3D; **Exit** returns to the view you had before.
 - **Elevations**: along a grid line (found from column and wall positions) or along a line you draw with two
   clicks in a plan; slice thickness sets how much of the model either side is shown.
 
